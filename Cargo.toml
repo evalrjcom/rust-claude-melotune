@@ -17,6 +17,8 @@ path = "src/melotune_v1.0.0.rs"
 default = ["bundled"]
 # Prebuilt FLTK. Disable to compile FLTK from source (static CRT on Windows).
 bundled = ["fltk/fltk-bundled"]
+# Needed for a static MSVC build: build scripts do not see RUSTFLAGS crt-static.
+static-crt = ["fltk/static-msvcrt"]
 
 [dependencies]
 fltk = "1.5"

@@ -38,6 +38,7 @@ jobs:
         include:
           - target: x86_64-pc-windows-msvc
             tag: msvc
+            features: --features static-crt
           - target: x86_64-pc-windows-gnu
             tag: mingw
     env:
@@ -49,7 +50,7 @@ jobs:
         run: echo "C:\mingw64\bin" >> $env:GITHUB_PATH
       - if: matrix.tag == 'mingw'
         run: echo "CMAKE_GENERATOR=Ninja" >> $env:GITHUB_ENV
-      - run: cargo build --locked --release --no-default-features --target ${{ matrix.target }}
+      - run: cargo build --locked --release --no-default-features ${{ matrix.features }} --target ${{ matrix.target }}
       - run: |
           mkdir dist
           copy target/${{ matrix.target }}/release/melotune.exe dist/melotune_v1.0.0_windows_x86_64_${{ matrix.tag }}.exe

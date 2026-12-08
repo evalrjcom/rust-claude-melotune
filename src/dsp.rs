@@ -26,8 +26,8 @@ impl Fft {
 
     pub fn forward(&self, re: &mut [f32], im: &mut [f32]) {
         assert!(re.len() == self.n && im.len() == self.n);
-        for i in 0..self.n {
-            let j = self.rev[i] as usize;
+        for (i, &j) in self.rev.iter().enumerate() {
+            let j = j as usize;
             if j > i {
                 re.swap(i, j);
                 im.swap(i, j);

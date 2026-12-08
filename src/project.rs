@@ -1,7 +1,7 @@
 //! Project files (`.mtp`): a line-based text format. Audio is referenced by
 //! path and re-analysed on load; only the edits are stored.
 
-use crate::model::{Algorithm, Note, Project, HARMONICS, MAX_TRACKS};
+use crate::model::{Algorithm, Note, Project, MAX_TRACKS};
 use crate::music::{Chord, ChordQuality, ScaleKind, TempoMap, TempoPoint, Tuning};
 use crate::wav;
 use std::fmt::Write as _;
@@ -251,9 +251,9 @@ pub fn load(path: &Path) -> io::Result<Project> {
                 (t.mute, t.solo, t.visible) = (mute, solo, visible);
                 let tilt: f32 = num(&mut sit, sl)?;
                 t.sound.tilt_db = if tilt.is_finite() { tilt.clamp(-12.0, 12.0) } else { 0.0 };
-                for h in 0..HARMONICS {
+                for h in &mut t.sound.harmonics_db {
                     let v: f32 = num(&mut sit, sl)?;
-                    t.sound.harmonics_db[h] = if v.is_finite() { v.clamp(-60.0, 24.0) } else { 0.0 };
+                    *h = if v.is_finite() { v.clamp(-60.0, 24.0) } else { 0.0 };
                 }
                 let mut notes: Vec<Note> = Vec::new();
                 loop {
