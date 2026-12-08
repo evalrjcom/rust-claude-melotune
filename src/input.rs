@@ -10,6 +10,14 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// Largest number of device channels handled.
 pub const MAX_CHANNELS: usize = 32;
+
+/// Capture buffer to ask Windows for: 200 ms of frames (v1.2.1). The audio
+/// library's default is the smallest the system allows, so a briefly delayed
+/// capture thread left breaks in the take. Data still arrives every device
+/// period, so the meter is as quick as before.
+pub fn windows_capture_frames(rate: u32) -> u32 {
+    rate / 5
+}
 /// In automatic mode, at most this many inputs with signal are kept.
 const MAX_ACTIVE: usize = 8;
 /// -60 dBFS: below this an input counts as unused.

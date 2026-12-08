@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.1 - 2026-12-08
+
+### Fixed
+
+- Windows: recordings could contain short breaks, mostly in the first seconds,
+  because the smallest possible capture buffer was used. MeloTune now asks for
+  200 ms, and falls back to the system default if the driver refuses.
+
 ## 1.2.0 - 2026-12-08
 
 ### Recording

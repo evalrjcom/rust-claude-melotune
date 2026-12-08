@@ -1,10 +1,10 @@
-# MeloTune Developer Guide v1.2.0
+# MeloTune Developer Guide v1.2.1
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `src/melotune_v1.2.0.rs` | Binary entry point and CLI |
+| `src/melotune_v1.2.1.rs` | Binary entry point and CLI |
 | `src/lib.rs` | Headless core |
 | `src/analysis.rs` | YIN, segmentation, onsets, multi-pitch separation, tempo, chords |
 | `src/render.rs` | PSOLA / WSOLA resynthesis, Sound Editor filter, mix |
@@ -56,11 +56,14 @@ ring. The collector thread builds the mono take; *Automatic* mixes the inputs wi
   the real input count and rates, then closed before the stream opens.
 - A device is considered gone when frames stop arriving (0.5 s after a reported error,
   2 s without one, 5 s before the first frame).
+- Windows: the capture stream asks for 200 ms (`input::windows_capture_frames`),
+  falling back to the library default (the system minimum, which left breaks in takes).
 - The saved choice is `recording.cfg` in the data folder (parsed defensively).
 - A Flex gives a re-shown widget no place until `layout()`: use `App::show_footer`.
 
 Testing without hardware: PulseAudio null sinks as inputs, plus ALSA `pcm` entries with
-a `hint` section in `~/.asoundrc` to make extra devices appear.
+a `hint` section in `~/.asoundrc` to make extra devices appear. The Windows builds run
+under Wine against the same sinks; record a steady sine and look for jumps in the take.
 
 ## Recovery folders
 
