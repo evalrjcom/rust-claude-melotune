@@ -2,12 +2,15 @@
 
 use crate::analysis::{self, Analysis};
 use crate::music::{Chord, Scale, TempoMap};
+use crate::progress::Monitor;
 use crate::wav::Audio;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const MAX_TRACKS: usize = 64;
 pub const HARMONICS: usize = 16;
+/// Error text of a cancelled operation.
+pub const CANCELLED: &str = "cancelled";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Algorithm {
@@ -241,19 +244,30 @@ impl Project {
         &mut self,
         name: &str,
         path: Option<PathBuf>,
+        audio: Audio,
+        algorithm: Algorithm,
+    ) -> Result<usize, String> {
+        self.add_track_with(name, path, audio, algorithm, &Monitor::default())
+    }
+
+    /// `add_track` that reports progress and can be cancelled (v1.1.0). The
+    /// project is unchanged when it returns an error.
+    pub fn add_track_with(
+        &mut self,
+        name: &str,
+        path: Option<PathBuf>,
         mut audio: Audio,
         algorithm: Algorithm,
+        monitor: &Monitor,
     ) -> Result<usize, String> {
         if self.tracks.len() >= MAX_TRACKS {
             return Err(format!("track limit of {MAX_TRACKS} reached"));
         }
-        if self.tracks.is_empty() {
-            self.sample_rate = audio.sample_rate;
-        } else if audio.sample_rate != self.sample_rate {
-            audio.samples = crate::dsp::resample(&audio.samples, audio.sample_rate, self.sample_rate);
-            audio.sample_rate = self.sample_rate;
-        }
-        let (analysis, mut notes) = analysis::analyze(&audio, algorithm, self.a4);
+        let rate = if self.tracks.is_empty() { audio.sample_rate } else { self.sample_rate };
+        resample_to(&mut audio, rate, monitor)?;
+        let (analysis, mut notes) =
+            analysis::analyze_with(&audio, algorithm, self.a4, monitor).ok_or(CANCELLED)?;
+        self.sample_rate = rate;
         for n in &mut notes {
             n.id = self.new_id();
         }
@@ -275,9 +289,16 @@ impl Project {
 
     /// Re-runs analysis with another algorithm, discarding note edits.
     pub fn set_algorithm(&mut self, track: usize, algorithm: Algorithm) {
+        self.set_algorithm_with(track, algorithm, &Monitor::default());
+    }
+
+    /// Returns false, leaving the project unchanged, when cancelled.
+    pub fn set_algorithm_with(&mut self, track: usize, algorithm: Algorithm, monitor: &Monitor) -> bool {
         let a4 = self.a4;
-        let Some(audio) = self.tracks.get(track).map(|t| t.audio.clone()) else { return };
-        let (analysis, mut notes) = analysis::analyze(&audio, algorithm, a4);
+        let Some(audio) = self.tracks.get(track).map(|t| t.audio.clone()) else { return false };
+        let Some((analysis, mut notes)) = analysis::analyze_with(&audio, algorithm, a4, monitor) else {
+            return false;
+        };
         for n in &mut notes {
             n.id = self.new_id();
         }
@@ -285,6 +306,7 @@ impl Project {
         t.algorithm = algorithm;
         t.analysis = Arc::new(analysis);
         t.notes = notes;
+        true
     }
 
     pub fn find(&self, id: u64) -> Option<(usize, usize)> {
@@ -309,6 +331,28 @@ impl Project {
         }
     }
 
+    /// True when `other` holds the same user-visible content.
+    // v1.0.1: lets the editor skip undo steps for actions that changed nothing.
+    pub fn same_content(&self, other: &Project) -> bool {
+        self.sample_rate == other.sample_rate
+            && self.a4 == other.a4
+            && self.scale == other.scale
+            && self.tempo == other.tempo
+            && self.chords == other.chords
+            && self.tracks.len() == other.tracks.len()
+            && self.tracks.iter().zip(&other.tracks).all(|(a, b)| {
+                a.name == b.name
+                    && a.path == b.path
+                    && a.algorithm == b.algorithm
+                    && Arc::ptr_eq(&a.audio, &b.audio)
+                    && Arc::ptr_eq(&a.analysis, &b.analysis)
+                    && a.notes == b.notes
+                    && a.gain_db == b.gain_db
+                    && (a.mute, a.solo, a.visible) == (b.mute, b.solo, b.visible)
+                    && a.sound == b.sound
+            })
+    }
+
     /// Note Separation tool: cuts a note at a timeline position.
     pub fn split_note(&mut self, id: u64, at: f64) -> Option<u64> {
         let (ti, ni) = self.find(id)?;
@@ -322,6 +366,10 @@ impl Project {
         if cut < min || src_len - cut < min {
             return None;
         }
+        // v1.0.1: place the cut on a whole sample. Using the raw fraction left
+        // both halves up to a sample off, which counted as a timing edit and
+        // time-stretched audio the user had only separated.
+        let frac = cut as f64 / src_len as f64;
         let mut right = n.clone();
         right.id = new_id;
         right.src_start = n.src_start + cut;
@@ -329,6 +377,8 @@ impl Project {
         right.length = n.length * (1.0 - frac);
         right.fade_in = 0.0;
         right.transition = 0.0;
+        // v1.0.1: the second half has no onset of its own to shape.
+        right.attack = 0.0;
         n.src_end = n.src_start + cut;
         n.length *= frac;
         n.fade_out = 0.0;
@@ -374,6 +424,22 @@ impl Project {
     }
 }
 
+/// Converts `audio` to `rate`, refusing results that would exhaust memory.
+// v1.0.1: an 8 kHz file in a 384 kHz project used to grow 48-fold unchecked.
+pub fn resample_to(audio: &mut Audio, rate: u32, monitor: &Monitor) -> Result<(), String> {
+    if audio.sample_rate == rate {
+        return Ok(());
+    }
+    let wanted = audio.samples.len() as u64 * u64::from(rate) / u64::from(audio.sample_rate.max(1));
+    if wanted > 2 * crate::wav::MAX_FRAMES as u64 {
+        return Err("audio is too long to convert to the project sample rate".into());
+    }
+    audio.samples =
+        crate::dsp::resample_with(&audio.samples, audio.sample_rate, rate, monitor).ok_or(CANCELLED)?;
+    audio.sample_rate = rate;
+    Ok(())
+}
+
 /// Snapshot undo. Audio and analysis are shared by `Arc`, so snapshots are cheap.
 #[derive(Default)]
 pub struct History {
@@ -409,6 +475,30 @@ impl History {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Reverts the latest step without keeping it for redo.
+    // v1.0.1: used to take back the split made by the first half of a double-click.
+    pub fn cancel_last(&mut self, current: &mut Project) -> bool {
+        match self.undo.pop() {
+            Some(p) => {
+                *current = p;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Copies source paths assigned by a save into the stored snapshots.
+    // v1.0.1: undo after a first save no longer writes a second copy of the audio.
+    pub fn adopt_paths(&mut self, saved: &Project) {
+        for snapshot in self.undo.iter_mut().chain(&mut self.redo) {
+            for t in &mut snapshot.tracks {
+                if let Some(s) = saved.tracks.iter().find(|s| Arc::ptr_eq(&s.audio, &t.audio)) {
+                    t.path.clone_from(&s.path);
+                }
+            }
         }
     }
 

@@ -1,8 +1,9 @@
 //! Project files (`.mtp`): a line-based text format. Audio is referenced by
 //! path and re-analysed on load; only the edits are stored.
 
-use crate::model::{Algorithm, Note, Project, MAX_TRACKS};
+use crate::model::{resample_to, Algorithm, Note, Project, MAX_TRACKS};
 use crate::music::{Chord, ChordQuality, ScaleKind, TempoMap, TempoPoint, Tuning};
+use crate::progress::Monitor;
 use crate::wav;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
@@ -43,16 +44,41 @@ fn one_line(s: &str) -> String {
     s.replace(['\n', '\r'], " ")
 }
 
-/// Saves the project. Tracks that have no source file get one written next to
-/// the project first.
+/// True when `path` names the file a track was loaded from.
+pub fn is_source(project: &Project, path: &Path) -> bool {
+    let Ok(target) = fs::canonicalize(path) else { return false };
+    project
+        .tracks
+        .iter()
+        .filter_map(|t| t.path.as_deref())
+        .any(|p| fs::canonicalize(p).is_ok_and(|p| p == target))
+}
+
+/// Refuses to write an output file over a recording the project depends on.
+// v1.0.1: saving a project or MIDI file as `vocal.wav` destroyed the take.
+pub fn guard_source(project: &Project, path: &Path) -> io::Result<()> {
+    if is_source(project, path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "that file is the audio source of a track; choose a different name",
+        ));
+    }
+    Ok(())
+}
+
+/// Saves the project. Tracks that have no source file, or whose file has gone,
+/// get one written next to the project first.
 pub fn save(project: &mut Project, path: &Path) -> io::Result<()> {
+    guard_source(project, path)?;
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("project").to_string();
     for (i, t) in project.tracks.iter_mut().enumerate() {
-        if t.path.is_none() {
+        // v1.0.1: a moved or deleted source used to make saving impossible.
+        // The audio is still in memory, so write a fresh copy of it.
+        if t.path.as_ref().is_none_or(|p| !p.is_file()) {
             // Never overwrite an existing recording.
             let mut n = 0;
             let target = loop {
@@ -145,6 +171,11 @@ fn num<T: std::str::FromStr>(it: &mut SplitAsciiWhitespace, line: usize) -> io::
 }
 
 pub fn load(path: &Path) -> io::Result<Project> {
+    load_with(path, &Monitor::default())
+}
+
+/// `load` that reports progress and can be cancelled (v1.1.0).
+pub fn load_with(path: &Path, monitor: &Monitor) -> io::Result<Project> {
     let mut text = String::new();
     File::open(path)?.take(MAX_PROJECT_BYTES + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_PROJECT_BYTES {
@@ -163,7 +194,13 @@ pub fn load(path: &Path) -> io::Result<Project> {
         let (key, rest) = line.split_once(' ').unwrap_or((line, ""));
         let mut it = rest.split_ascii_whitespace();
         match key {
-            "rate" => p.sample_rate = num::<u32>(&mut it, ln)?.clamp(8_000, 384_000),
+            "rate" => {
+                // v1.0.1: note positions of earlier tracks depend on the rate.
+                if !p.tracks.is_empty() {
+                    return Err(bad(ln, "rate must come before the tracks"));
+                }
+                p.sample_rate = num::<u32>(&mut it, ln)?.clamp(8_000, 384_000);
+            }
             "a4" => {
                 let a: f32 = num(&mut it, ln)?;
                 p.a4 = if a.is_finite() { a.clamp(380.0, 500.0) } else { 440.0 };
@@ -194,7 +231,7 @@ pub fn load(path: &Path) -> io::Result<Project> {
                 let quality =
                     *ChordQuality::ALL.get(num::<usize>(&mut it, ln)?).ok_or_else(|| bad(ln, "chord"))?;
                 if time.is_finite() {
-                    p.chords.push(Chord { time, root, quality });
+                    p.chords.push(Chord { time: time.max(0.0), root, quality });
                 }
             }
             "track" => {
@@ -229,12 +266,9 @@ pub fn load(path: &Path) -> io::Result<Project> {
                 let full = if file.is_absolute() { file } else { dir.join(file) };
                 let mut audio = wav::read(&full)?;
                 // Note positions are in project-rate samples, whichever track is first.
-                if audio.sample_rate != p.sample_rate {
-                    audio.samples = crate::dsp::resample(&audio.samples, audio.sample_rate, p.sample_rate);
-                    audio.sample_rate = p.sample_rate;
-                }
+                resample_to(&mut audio, p.sample_rate, monitor).map_err(|e| bad(ln, &e))?;
                 let project_a4 = std::mem::replace(&mut p.a4, analysis_a4);
-                let added = p.add_track(&name, Some(full), audio, alg);
+                let added = p.add_track_with(&name, Some(full), audio, alg, monitor);
                 p.a4 = project_a4;
                 let index = added.map_err(|e| bad(ln, &e))?;
                 let voices = p.tracks[index].analysis.voices.len();
@@ -317,6 +351,8 @@ pub fn load(path: &Path) -> io::Result<Project> {
             _ => return Err(bad(ln, "unknown key")),
         }
     }
+    // v1.0.1: Chord Grid snapping assumes time order; a hand-edited file may not.
+    p.chords.sort_by(|a, b| a.time.total_cmp(&b.time));
     // Ids must stay unique so selection and editing target one note.
     let mut seen = std::collections::HashSet::new();
     if !p.tracks.iter().flat_map(|t| &t.notes).all(|n| seen.insert(n.id)) {

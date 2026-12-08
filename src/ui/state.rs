@@ -2,6 +2,8 @@
 
 use melotune::macros::Snap;
 use melotune::model::{History, Note, Project};
+use melotune::render::CurveCache;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -130,6 +132,10 @@ pub struct State {
     pub looping: bool,
     pub click: bool,
     pub drag: Drag,
+    /// Note separated by the last Split-tool click (see `editor::push`).
+    pub split_click: Option<u64>,
+    /// Filled while drawing, which only has shared access to the state.
+    pub curves: RefCell<CurveCache>,
     pub path: Option<PathBuf>,
     pub dirty: bool,
 }
@@ -154,6 +160,8 @@ impl State {
             looping: false,
             click: false,
             drag: Drag::None,
+            split_click: None,
+            curves: RefCell::default(),
             path: None,
             dirty: false,
         }
@@ -161,9 +169,14 @@ impl State {
 
     /// Records an undo step and applies `f`.
     pub fn change(&mut self, f: impl FnOnce(&mut Project)) {
-        self.history.push(self.project.clone());
+        let before = self.project.clone();
         f(&mut self.project);
-        self.dirty = true;
+        // v1.0.1: no-op actions used to add empty undo steps, mark the project
+        // unsaved and throw away the redo list.
+        if !before.same_content(&self.project) {
+            self.history.push(before);
+            self.dirty = true;
+        }
         self.prune();
     }
 

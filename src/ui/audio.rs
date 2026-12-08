@@ -3,8 +3,11 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
+use melotune::ring::Ring;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 const MAX_RECORD_SECONDS: usize = 600;
 
@@ -107,16 +110,19 @@ impl Player {
 }
 
 pub struct Recorder {
-    _stream: Stream,
-    buffer: Arc<Mutex<Vec<f32>>>,
+    stream: Option<Stream>,
+    stop: Arc<AtomicBool>,
+    /// Samples collected so far, for the length limit.
+    collected: Arc<AtomicUsize>,
+    collector: Option<JoinHandle<(Vec<f32>, usize)>>,
+    limit: usize,
     pub rate: u32,
 }
 
 fn input_stream<T: SizedSample>(
     device: &cpal::Device,
     config: &StreamConfig,
-    buffer: Arc<Mutex<Vec<f32>>>,
-    limit: usize,
+    ring: Arc<Ring>,
 ) -> Result<Stream, String>
 where
     f32: FromSample<T>,
@@ -126,14 +132,10 @@ where
         .build_input_stream(
             config,
             move |data: &[T], _| {
-                if let Ok(mut b) = buffer.lock() {
-                    for frame in data.chunks(channels) {
-                        if b.len() >= limit {
-                            break;
-                        }
-                        let sum: f32 = frame.iter().map(|s| f32::from_sample(*s)).sum();
-                        b.push(sum / frame.len() as f32);
-                    }
+                // v1.1.0: no lock and no allocation on the audio thread.
+                for frame in data.chunks(channels) {
+                    let sum: f32 = frame.iter().map(|s| f32::from_sample(*s)).sum();
+                    ring.push(sum / frame.len() as f32);
                 }
             },
             |e| eprintln!("melotune: recording error: {e}"),
@@ -149,22 +151,67 @@ impl Recorder {
         let config = supported.config();
         let rate = config.sample_rate.0;
         let limit = rate as usize * MAX_RECORD_SECONDS;
-        let buffer = Arc::new(Mutex::new(Vec::with_capacity(rate as usize * 60)));
-        let b = buffer.clone();
+        // Room for a few seconds, in case the collector is delayed.
+        let ring = Arc::new(Ring::new(rate as usize * 4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let collected = Arc::new(AtomicUsize::new(0));
+        // A thread of its own, because dialogs stall the UI loop's timer.
+        let collector = {
+            let (ring, stop, collected) = (ring.clone(), stop.clone(), collected.clone());
+            std::thread::Builder::new()
+                .name("melotune-record".into())
+                .spawn(move || {
+                    let mut take = Vec::with_capacity(rate as usize * 60);
+                    let mut lost = 0;
+                    loop {
+                        // Read the flag first, so the final drain gets everything.
+                        let last = stop.load(Ordering::Acquire);
+                        // Overflow after the take is full is not a loss.
+                        if take.len() < limit {
+                            lost = ring.dropped();
+                        }
+                        ring.drain_into(&mut take);
+                        take.truncate(limit);
+                        collected.store(take.len(), Ordering::Relaxed);
+                        if last {
+                            return (take, lost);
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                })
+                .map_err(|e| e.to_string())?
+        };
+        let mut recorder =
+            Recorder { stream: None, stop, collected, collector: Some(collector), limit, rate };
+        let r = ring;
         let stream = match supported.sample_format() {
-            SampleFormat::F32 => input_stream::<f32>(&device, &config, b, limit),
-            SampleFormat::I16 => input_stream::<i16>(&device, &config, b, limit),
-            SampleFormat::U16 => input_stream::<u16>(&device, &config, b, limit),
-            SampleFormat::I32 => input_stream::<i32>(&device, &config, b, limit),
+            SampleFormat::F32 => input_stream::<f32>(&device, &config, r),
+            SampleFormat::I16 => input_stream::<i16>(&device, &config, r),
+            SampleFormat::U16 => input_stream::<u16>(&device, &config, r),
+            SampleFormat::I32 => input_stream::<i32>(&device, &config, r),
             f => Err(format!("unsupported device format {f}")),
         }?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Recorder { _stream: stream, buffer, rate })
+        recorder.stream = Some(stream);
+        Ok(recorder)
     }
 
-    pub fn finish(self) -> Vec<f32> {
-        let Recorder { _stream, buffer, .. } = self;
-        drop(_stream);
-        buffer.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default()
+    // v1.0.1: lets the UI finish a take that hit the length limit.
+    pub fn is_full(&self) -> bool {
+        self.collected.load(Ordering::Relaxed) >= self.limit
+    }
+
+    /// Stops and returns the take and the number of samples that were lost.
+    pub fn finish(mut self) -> (Vec<f32>, usize) {
+        drop(self.stream.take());
+        self.stop.store(true, Ordering::Release);
+        self.collector.take().and_then(|c| c.join().ok()).unwrap_or_default()
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        drop(self.stream.take());
+        self.stop.store(true, Ordering::Release);
     }
 }
