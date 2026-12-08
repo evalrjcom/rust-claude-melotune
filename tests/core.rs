@@ -250,7 +250,6 @@ fn version_is_consistent_everywhere() {
         "Cargo.toml".to_string(),
         "README.md".to_string(),
         "CHANGELOG.md".to_string(),
-        ".github/workflows/build.yml".to_string(),
         format!("src/melotune_v{v}.rs"),
         format!("docs/MeloTune_User_Guide_v{v}.md"),
         format!("docs/MeloTune_Developer_Guide_v{v}.md"),

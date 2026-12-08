@@ -24,7 +24,10 @@ jobs:
       - run: cargo clippy --locked --all-targets --release -- -D warnings
       - run: cargo test --locked --release
       - run: cargo build --locked --release
-      - run: mkdir dist && cp target/release/melotune dist/melotune_v1.1.0_linux_x86_64
+      - name: Collect binary
+        run: |
+          v=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          mkdir dist && cp target/release/melotune "dist/melotune_v${v}_linux_x86_64"
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -51,35 +54,35 @@ jobs:
       - if: matrix.tag == 'mingw'
         run: echo "CMAKE_GENERATOR=Ninja" >> $env:GITHUB_ENV
       - run: cargo build --locked --release --no-default-features ${{ matrix.features }} --target ${{ matrix.target }}
-      - run: |
+      - name: Collect binary
+        shell: bash
+        run: |
+          v=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
           mkdir dist
-          copy target/${{ matrix.target }}/release/melotune.exe dist/melotune_v1.1.0_windows_x86_64_${{ matrix.tag }}.exe
+          cp target/${{ matrix.target }}/release/melotune.exe "dist/melotune_v${v}_windows_x86_64_${{ matrix.tag }}.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: windows-${{ matrix.tag }}
           path: dist/
 
+  # A new version on main is tagged and published automatically; pushed v* tags
+  # still work. Pull requests and other branches never get write access.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [linux, windows]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - run: cd dist && sha256sum melotune_* > SHA256SUMS
-      # Publishing from the GitHub web UI creates the release before this job runs,
-      # so attach to it when present and create it otherwise.
-      - name: Publish binaries
-        run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-              --title "MeloTune $GITHUB_REF_NAME" --generate-notes
-          fi
+      - name: Publish release
+        run: sh tools/publish_release.sh
         env:
           GH_TOKEN: ${{ github.token }}

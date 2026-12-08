@@ -66,8 +66,12 @@ not a pass mark: it mixes detector and resynthesis errors and has no ground trut
 
 A version bump changes all of these together (a test enforces most of them):
 `Cargo.toml`, `lib.rs` `VERSION`, the entry file's name and header and help text,
-`README.md`, `CHANGELOG.md`, both guide file names and titles, and the artifact
-names in `.github/workflows/build.yml`. Then tag `vX.Y.Z`.
+`README.md`, `CHANGELOG.md`, and both guide file names and titles.
+
+Merging that to `main` publishes the release: no manual tag. `tools/publish_release.sh`
+takes the version from `Cargo.toml` and the notes from that version's `CHANGELOG.md`
+section, uploads to a draft, then publishes. A version that is already published is
+left alone, so ordinary merges release nothing. Binary names follow the version.
 
 ## Audit notes (v1.0.1)
 
