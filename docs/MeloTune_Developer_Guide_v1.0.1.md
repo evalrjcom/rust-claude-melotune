@@ -45,8 +45,10 @@ names in `.github/workflows/build.yml`. Then tag `vX.Y.Z`.
 
 ## Audit notes (v1.0.1)
 
-Fixes are listed in `CHANGELOG.md` and marked `// v1.0.1:` in the code. Each library
-fix has a regression test at the end of `tests/core.rs`; GUI fixes are verified by hand.
+Fixes are listed in `CHANGELOG.md` and marked `// v1.0.1:` in the code. The main
+library fixes have regression tests at the end of `tests/core.rs`. Without an automated
+test: all GUI and command-line fixes, de-essing level, split attack, the resample limit
+and the `rate` line check.
 
 Open items:
 
