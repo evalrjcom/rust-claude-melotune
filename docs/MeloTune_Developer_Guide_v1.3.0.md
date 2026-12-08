@@ -55,7 +55,8 @@ Dependencies are only `fltk` and `cpal`.
 
 CI builds both Apple targets, joins them with `lipo`, signs ad hoc and zips
 `MeloTune.app` (`tools/package_macos.sh`). It runs the tests and checks that the demo
-window stays open for 20 s. Not notarised.
+window stays open for 20 s. Not notarised. The runner is Intel (`macos-15-intel`, retired
+by GitHub in 2027), so the Apple-silicon half is built but never run in CI.
 
 ## Threads
 

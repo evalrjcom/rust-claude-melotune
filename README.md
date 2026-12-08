@@ -55,7 +55,7 @@ Linux, MSVC, MinGW and macOS builds.
 | VST3 / AU / AAX plug-in, ARA 2 | **No** |
 | Shortcut search and customisation | Yes (one set; no switchable sets) |
 | Magnify tool | Yes |
-| macOS | Yes, built and started by CI; not yet tried by hand |
+| macOS | Yes, built by CI and started on Intel; not yet tried by hand |
 
 ## Known limits
 

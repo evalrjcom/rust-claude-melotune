@@ -66,7 +66,9 @@ jobs:
           path: dist/
 
   macos:
-    runs-on: macos-latest
+    # Apple-silicon runners often could not be had, which would block releases.
+    # GitHub retires this Intel image in 2027; move to macos-latest by then.
+    runs-on: macos-15-intel
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
