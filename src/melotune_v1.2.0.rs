@@ -1,10 +1,11 @@
-//! MeloTune v1.1.0 - note-based pitch and time editor (Rust + FLTK).
-//! File: src/melotune_v1.1.0.rs
+//! MeloTune v1.2.0 - note-based pitch and time editor (Rust + FLTK).
+//! File: src/melotune_v1.2.0.rs
 //!
 //! Usage: melotune [project.mtp | audio.wav ...]   open the editor
 //!        melotune --help                          headless commands
 //!
 //! Changelog: see CHANGELOG.md.
+//!   1.2.0  Microphone and audio interface selection, level meter, device checks.
 //!   1.1.0  Multi-core analysis, progress and Cancel, autosave and recovery.
 //!   1.0.1  Audit fixes: source files are never overwritten, safer CLI parsing.
 //!   1.0.0  First release.
@@ -23,7 +24,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const HELP: &str = "MeloTune v1.1.0
+const HELP: &str = "MeloTune v1.2.0
   melotune [project.mtp | audio.wav ...]   open the editor
   melotune --demo                          open the built-in demo session
   melotune analyze <in.wav> [--alg NAME]   list detected notes

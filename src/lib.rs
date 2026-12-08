@@ -1,9 +1,10 @@
-//! MeloTune v1.1.0 core library: analysis, editing model and rendering.
-//! The GUI lives in the binary (`melotune_v1.1.0.rs`); everything here is headless.
+//! MeloTune v1.2.0 core library: analysis, editing model and rendering.
+//! The GUI lives in the binary (`melotune_v1.2.0.rs`); everything here is headless.
 
 pub mod analysis;
 pub mod demo;
 pub mod dsp;
+pub mod input;
 pub mod macros;
 pub mod midi;
 pub mod model;
@@ -15,5 +16,5 @@ pub mod render;
 pub mod ring;
 pub mod wav;
 
-pub const VERSION: &str = "1.1.0";
+pub const VERSION: &str = "1.2.0";
 pub const APP_NAME: &str = "MeloTune";

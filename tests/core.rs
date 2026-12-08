@@ -517,3 +517,136 @@ fn curve_cache_follows_edits() {
         assert_eq!(*cached, render::target_curve(&t.analysis, &note, SR, 440.0), "edit {edit}");
     }
 }
+
+// ---- v1.2.0 recording inputs ----
+
+use melotune::input::{self, ChannelPick, Collector, Meter, Settings};
+
+/// Runs device frames through the same path as the recorder.
+fn capture(frames: &[Vec<f32>], pick: ChannelPick) -> (Vec<f32>, usize, f32) {
+    let channels = frames[0].len();
+    let ring = Ring::new(1 << 16);
+    let meter = Meter::default();
+    frames.iter().for_each(|f| input::feed(f, pick, &ring, &meter));
+    let mut queued = Vec::new();
+    ring.drain_into(&mut queued);
+    let mut take = Collector::new(pick.width(channels), 1 << 20);
+    take.add(&queued);
+    (take.finish(), meter.clipped(), meter.take_peak())
+}
+
+fn interface(channels: usize, live: &[(usize, f32)]) -> Vec<Vec<f32>> {
+    (0..1000)
+        .map(|i| {
+            let mut f = vec![0.0002; channels]; // idle inputs hiss a little
+            for &(c, level) in live {
+                f[c] = if i % 2 == 0 { level } else { -level };
+            }
+            f
+        })
+        .collect()
+}
+
+#[test]
+fn a_mic_on_one_input_of_an_interface_keeps_its_full_level() {
+    for (channels, at) in [(1, 0), (2, 0), (2, 1), (18, 5), (32, 31)] {
+        let (take, _, peak) = capture(&interface(channels, &[(at, 0.5)]), ChannelPick::Auto);
+        assert_eq!(take.len(), 1000);
+        assert!(take.iter().all(|s| (s.abs() - 0.5).abs() < 1e-6), "{channels} ch, input {at}");
+        assert_eq!(peak, 0.5);
+    }
+    // A stereo microphone is mixed.
+    let (take, ..) = capture(&interface(2, &[(0, 0.4), (1, 0.6)]), ChannelPick::Auto);
+    assert!(take.iter().all(|s| (s.abs() - 0.5).abs() < 1e-6));
+}
+
+#[test]
+fn chosen_inputs_are_recorded_and_nothing_else() {
+    let frames = interface(4, &[(0, 0.9), (2, 0.2), (3, 0.4)]);
+    let (take, _, peak) = capture(&frames, ChannelPick::Single(2));
+    assert!(take.iter().all(|s| (s.abs() - 0.2).abs() < 1e-6));
+    assert_eq!(peak, 0.2, "the meter follows the chosen input");
+    let (take, ..) = capture(&frames, ChannelPick::Pair(2));
+    assert!(take.iter().all(|s| (s.abs() - 0.3).abs() < 1e-6));
+}
+
+#[test]
+fn bad_samples_are_removed_and_clipping_is_counted() {
+    let frames = vec![vec![f32::NAN], vec![f32::INFINITY], vec![1.0], vec![-1.0]];
+    let (take, clipped, _) = capture(&frames, ChannelPick::Auto);
+    assert!(take.iter().all(|s| s.is_finite()));
+    assert_eq!(clipped, 2);
+}
+
+#[test]
+fn full_ring_drops_whole_frames_so_channels_stay_aligned() {
+    let ring = Ring::new(8);
+    (0..5).for_each(|i| ring.push_frame(&[i as f32, -(i as f32), 100.0]));
+    let mut got = Vec::new();
+    ring.drain_into(&mut got);
+    assert_eq!(got, [0.0, -0.0, 100.0, 1.0, -1.0, 100.0]);
+    assert_eq!(ring.dropped(), 3);
+}
+
+#[test]
+fn collector_stops_at_the_limit() {
+    let mut take = Collector::new(2, 3);
+    take.add(&[0.5; 20]);
+    assert!(take.is_full());
+    assert_eq!(take.finish().len(), 3);
+    assert!(Collector::new(1, 10).finish().is_empty());
+}
+
+#[test]
+fn take_warnings_name_the_problem() {
+    let warn = |level: f32, lost, clipped| input::take_warnings(&[level; 100], 48_000, lost, clipped);
+    assert!(warn(0.3, 0, 0).is_empty());
+    assert!(warn(0.0, 0, 0)[0].contains("silent"));
+    assert!(warn(0.005, 0, 0)[0].contains("very quiet"));
+    assert!(warn(0.3, 0, 4800)[0].contains("clipped"));
+    assert!(warn(0.3, 24_000, 0)[0].contains("0.50 s"));
+}
+
+#[test]
+fn recording_settings_survive_a_round_trip_and_reject_junk() {
+    let s = Settings {
+        device: Some("plughw:CARD=Microphone,DEV=0".into()),
+        channel: ChannelPick::Pair(2),
+        rate: Some(96_000),
+    };
+    assert_eq!(Settings::decode(&s.encode()), s);
+    let dir = temp("settings");
+    let file = dir.join("sub/recording.cfg");
+    s.save(&file).unwrap();
+    assert_eq!(Settings::load(&file), s);
+    assert_eq!(Settings::load(&dir.join("missing")), Settings::default());
+    std::fs::remove_dir_all(dir).unwrap();
+    let junk = "device=\u{1}\nchannel=single 99\nrate=7\nnonsense\n=\n";
+    assert_eq!(Settings::decode(junk), Settings::default());
+    assert_eq!(Settings::decode(&format!("device={}", "x".repeat(999))).device, None);
+    assert_eq!(ChannelPick::Single(3).fit(2), ChannelPick::Auto);
+    assert_eq!(ChannelPick::Pair(1).fit(2), ChannelPick::Auto);
+    assert_eq!(ChannelPick::choices(1), [ChannelPick::Auto, ChannelPick::Single(0)]);
+    assert_eq!(ChannelPick::choices(4).len(), 1 + 4 + 2);
+}
+
+#[test]
+fn linux_devices_get_readable_names() {
+    let cards = input::parse_cards(
+        " 0 [PCH            ]: HDA-Intel - HDA Intel PCH\n                      HDA Intel PCH at 0xf\n \
+         1 [Microphone     ]: USB-Audio - Blue Microphones\n",
+    );
+    assert_eq!(cards.len(), 2);
+    let label = |n| input::linux_label(n, &cards);
+    assert_eq!(
+        label("plughw:CARD=Microphone,DEV=0"),
+        Some((2, "Blue Microphones (direct, Microphone)".into()))
+    );
+    assert_eq!(label("pipewire"), Some((1, "PipeWire".into())));
+    for hidden in ["hw:CARD=PCH,DEV=0", "surround51:CARD=PCH,DEV=0", "dsnoop:CARD=PCH", "null"] {
+        assert_eq!(label(hidden), None, "{hidden}");
+    }
+    assert_eq!(input::preferred_rate(&[44_100, 48_000]), Some(48_000));
+    assert_eq!(input::preferred_rate(&[16_000]), Some(16_000));
+    assert_eq!(input::preferred_rate(&[]), None);
+}

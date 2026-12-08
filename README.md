@@ -1,4 +1,4 @@
-# MeloTune v1.1.0
+# MeloTune v1.2.0
 
 A note-based pitch and time editor written in Rust with an FLTK interface,
 modelled on the published feature set of Melodyne 5 studio.
@@ -26,7 +26,7 @@ Linux, MSVC and MinGW binaries.
 
 ## Feature status
 
-| Melodyne studio feature | MeloTune v1.1.0 |
+| Melodyne studio feature | MeloTune v1.2.0 |
 | --- | --- |
 | Melodic algorithm, sibilant detection | Yes |
 | Percussive, Percussive Pitched, Universal | Yes (onset based) |
@@ -43,12 +43,16 @@ Linux, MSVC and MinGW binaries.
 | Sound Editor | Partial: 16 harmonic levels and spectral tilt |
 | Audio-to-MIDI | Yes |
 | Standalone playback and recording | Yes |
+| Mic, USB mic and interface selection, input meter | Yes |
 | VST3 / AU / AAX plug-in, ARA 2 | **No** |
 | Shortcut search and shortcut sets | **No** |
 
 ## Known limits
 
-- Audio is processed in **mono**; stereo files are down-mixed.
+- Audio is processed in **mono**; stereo files are down-mixed and a take is one track.
+- Recording uses the system's audio layer (ALSA / PipeWire / PulseAudio, Windows
+  WASAPI). No ASIO, no input monitoring and no latency-compensated overdubbing.
+- Recording was tested with virtual devices, not with physical hardware.
 - WAV only, up to 30 minutes and 512 MiB per file.
 - Edits are heard the next time playback starts, not while it runs.
 - Polyphonic results are well below commercial quality; octave doublings can merge.
@@ -58,6 +62,6 @@ Linux, MSVC and MinGW binaries.
 
 ## Documentation
 
-- [User guide](docs/MeloTune_User_Guide_v1.1.0.md)
-- [Developer guide](docs/MeloTune_Developer_Guide_v1.1.0.md)
+- [User guide](docs/MeloTune_User_Guide_v1.2.0.md)
+- [Developer guide](docs/MeloTune_Developer_Guide_v1.2.0.md)
 - [Changelog](CHANGELOG.md)
