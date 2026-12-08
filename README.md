@@ -1,4 +1,4 @@
-# MeloTune v1.2.1
+# MeloTune v1.2.2
 
 A note-based pitch and time editor written in Rust with an FLTK interface,
 modelled on the published feature set of Melodyne 5 studio.
@@ -26,7 +26,7 @@ Linux, MSVC and MinGW binaries.
 
 ## Feature status
 
-| Melodyne studio feature | MeloTune v1.2.1 |
+| Melodyne studio feature | MeloTune v1.2.2 |
 | --- | --- |
 | Melodic algorithm, sibilant detection | Yes |
 | Percussive, Percussive Pitched, Universal | Yes (onset based) |
@@ -62,6 +62,6 @@ Linux, MSVC and MinGW binaries.
 
 ## Documentation
 
-- [User guide](docs/MeloTune_User_Guide_v1.2.1.md)
-- [Developer guide](docs/MeloTune_Developer_Guide_v1.2.1.md)
+- [User guide](docs/MeloTune_User_Guide_v1.2.2.md)
+- [Developer guide](docs/MeloTune_Developer_Guide_v1.2.2.md)
 - [Changelog](CHANGELOG.md)

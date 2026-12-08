@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.2 - 2026-12-08
+
+### Fixed
+
+- Space now plays and stops after using a snap menu or a side button; it used to
+  reopen it. On Windows this also happened right after launch.
+
 ## 1.2.1 - 2026-12-08
 
 ### Fixed
