@@ -1,10 +1,10 @@
-# MeloTune Developer Guide v1.2.2
+# MeloTune Developer Guide v1.2.3
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `src/melotune_v1.2.2.rs` | Binary entry point and CLI |
+| `src/melotune_v1.2.3.rs` | Binary entry point and CLI |
 | `src/lib.rs` | Headless core |
 | `src/analysis.rs` | YIN, segmentation, onsets, multi-pitch separation, tempo, chords |
 | `src/render.rs` | PSOLA / WSOLA resynthesis, Sound Editor filter, mix |
@@ -44,6 +44,19 @@ worker that receives a cheap `Project` clone (audio is `Arc`) and posts a `Job` 
 Editing is disabled while a worker runs; each job gets a fresh `Monitor`.
 Recording adds a collector thread, and autosave writes on a short-lived thread. Never hold a `RefCell` borrow across a
 dialog: dialogs run a nested event loop that redraws.
+
+## Pitch shifting
+
+PSOLA in `render.rs`. What keeps it clean:
+
+- `pitch_marks` follows each voiced stretch by waveform likeness, over the whole
+  source, so marks sit at the same point of every cycle and all notes agree on them.
+  Picking each cycle's highest sample made marks jump between peaks.
+- Grain spacing is the source cycle divided by the wanted ratio, and a voiced stretch
+  starts on a source mark, so a near-zero edit rebuilds the original.
+- The shift is the difference between the wanted and analysed pitch curves.
+- A note continues the previous note's grain positions across their crossfade.
+- Unvoiced holes of up to 30 ms are bridged.
 
 ## Recording
 

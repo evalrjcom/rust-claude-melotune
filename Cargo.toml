@@ -1,9 +1,9 @@
 [package]
 name = "melotune"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2021"
 rust-version = "1.89" # v1.1.0: std file locks for crash recovery
-description = "MeloTune v1.2.2 - note-based pitch and time editor (Rust + FLTK)"
+description = "MeloTune v1.2.3 - note-based pitch and time editor (Rust + FLTK)"
 publish = false
 
 [lib]
@@ -12,7 +12,7 @@ path = "src/lib.rs"
 
 [[bin]]
 name = "melotune"
-path = "src/melotune_v1.2.2.rs"
+path = "src/melotune_v1.2.3.rs"
 
 [features]
 default = ["bundled"]

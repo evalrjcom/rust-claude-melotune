@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.3 - 2026-12-08
+
+### Fixed
+
+- Correct Pitch and other pitch edits could add clicks, pops and static. The pitch
+  shifter lost step with the waveform; it now follows every cycle, so an edited note
+  stays close to the original sound.
+
 ## 1.2.2 - 2026-12-08
 
 ### Fixed

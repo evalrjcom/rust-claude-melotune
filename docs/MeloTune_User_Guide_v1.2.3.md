@@ -1,4 +1,4 @@
-# MeloTune User Guide v1.2.2
+# MeloTune User Guide v1.2.3
 
 ## Quick start
 

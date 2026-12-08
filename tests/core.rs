@@ -659,3 +659,102 @@ fn windows_capture_buffer_is_200_ms_at_every_rate() {
         assert_eq!(melotune::input::windows_capture_frames(rate) * 5, rate);
     }
 }
+
+// ---- v1.2.3 pitch shifting without roughness or pops ----
+
+/// A steady tone whose cycle has two nearly equal peaks, with microphone noise.
+fn twin_peak_tone(hz: f64) -> Audio {
+    let mut seed = 0x1234_5678u32;
+    let samples = (0..SR as usize * 2)
+        .map(|i| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let noise = (seed as f32 / u32::MAX as f32 - 0.5) * 0.04;
+            let t = i as f64 / f64::from(SR);
+            let w = std::f64::consts::TAU * hz * t;
+            let edge = (t / 0.05).min((2.0 - t) / 0.05).clamp(0.0, 1.0);
+            ((0.12 * w.sin() + 0.3 * (2.0 * w + 0.4).sin() + 0.08 * (5.0 * w).sin()) * edge) as f32 + noise
+        })
+        .collect();
+    Audio { sample_rate: SR, samples }
+}
+
+/// Likeness of one stretch of `x` to the stretch about one period later.
+fn periodicity(x: &[f32], at: usize, period: usize) -> f32 {
+    let len = 1100;
+    (period - 4..=period + 4)
+        .map(|lag| {
+            let (a, b) = (&x[at..at + len], &x[at + lag..at + lag + len]);
+            let dot: f32 = a.iter().zip(b).map(|(p, q)| p * q).sum();
+            let energy = |s: &[f32]| s.iter().map(|v| v * v).sum::<f32>();
+            dot / (energy(a) * energy(b)).sqrt()
+        })
+        .fold(-1.0, f32::max)
+}
+
+#[test]
+fn a_tiny_pitch_edit_sounds_like_the_original() {
+    for audio in [two_notes(), twin_peak_tone(150.0)] {
+        let mut p = project_with(audio.clone(), Algorithm::Melodic);
+        let all = ids(&p, 0);
+        p.edit(&all, |n| n.pitch += 0.0005);
+        let out = render::mix(&p);
+        let error: f32 = audio.samples.iter().zip(&out).map(|(a, b)| (a - b) * (a - b)).sum();
+        let signal: f32 = audio.samples.iter().map(|a| a * a).sum();
+        let db = 10.0 * (error / signal).log10();
+        assert!(db < -18.0, "resynthesis error {db} dB");
+    }
+}
+
+#[test]
+fn a_corrected_tone_stays_clean() {
+    let mut p = project_with(twin_peak_tone(150.0), Algorithm::Melodic);
+    let all = ids(&p, 0);
+    p.edit(&all, |n| n.pitch += 0.4);
+    let out = render::mix(&p);
+    let period = (f64::from(SR) / (150.0 * 2f64.powf(0.4 / 12.0))).round() as usize;
+    let worst = (8_000..70_000).step_by(1_000).map(|at| periodicity(&out, at, period)).fold(1.0, f32::min);
+    assert!(worst > 0.97, "roughest stretch {worst}");
+}
+
+#[test]
+fn joined_notes_corrected_together_have_no_dip_between_them() {
+    let mut p = project_with(twin_peak_tone(220.0), Algorithm::Melodic);
+    let first = p.tracks[0].notes[0].clone();
+    let cut = first.start + first.length * 0.5137;
+    let right = p.split_note(first.id, cut).expect("a split");
+    p.edit(&[first.id], |n| n.pitch += 0.35);
+    p.edit(&[right], |n| n.pitch += 0.35);
+    let out = render::mix(&p);
+    let rms = |at: usize| (out[at..at + 220].iter().map(|v| v * v).sum::<f32>() / 220.0).sqrt();
+    let usual = rms(20_000);
+    let middle = (cut * f64::from(SR)) as usize;
+    for at in (middle - 1_500..middle + 1_500).step_by(55) {
+        let level = rms(at) / usual;
+        assert!((0.8..1.25).contains(&level), "level {level} at {at}");
+    }
+}
+
+#[test]
+fn broken_low_notes_with_extreme_edits_render_finite_audio() {
+    // Bursts of very low pitch with short silences, stretched and shifted hard.
+    let samples: Vec<f32> = (0..SR as usize * 3)
+        .map(|i| {
+            let t = i as f64 / f64::from(SR);
+            let on = if (t * 1000.0) as usize % 170 < 120 { 1.0 } else { 0.0 };
+            ((std::f64::consts::TAU * 52.0 * t).sin() * 0.4 * on) as f32
+        })
+        .collect();
+    let base = project_with(Audio { sample_rate: SR, samples }, Algorithm::Melodic);
+    for (pitch, stretch) in [(-24.0, 0.1), (24.0, 4.0), (0.5, 1.0), (-0.5, 0.33)] {
+        let mut p = base.clone();
+        let all = ids(&p, 0);
+        p.edit(&all, |n| {
+            n.pitch += pitch;
+            n.length *= stretch;
+        });
+        let out = render::mix(&p);
+        assert!(out.iter().all(|v| v.is_finite() && v.abs() < 2.0), "{pitch} {stretch}");
+    }
+}
