@@ -71,6 +71,15 @@ jobs:
           path: dist
           merge-multiple: true
       - run: cd dist && sha256sum melotune_* > SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "MeloTune $GITHUB_REF_NAME" --generate-notes
+      # Publishing from the GitHub web UI creates the release before this job runs,
+      # so attach to it when present and create it otherwise.
+      - name: Publish binaries
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+              --title "MeloTune $GITHUB_REF_NAME" --generate-notes
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
