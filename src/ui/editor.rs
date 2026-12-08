@@ -326,8 +326,9 @@ fn push(s: &mut State, w: &Widget, send: &app::Sender<Msg>) {
     let t = s.time_of(w.x(), mx).max(0.0);
     if my < w.y() + RULER_H {
         s.playhead = t;
+        // v1.0.1: seek on release. Seeking now would restart playback, which
+        // disables the editor and swallowed the rest of a loop-range drag.
         s.drag = Drag::Loop { from: t };
-        send.send(Msg::Seek);
         return;
     }
     if my < w.y() + RULER_H + CHORD_H {
@@ -348,14 +349,26 @@ fn push(s: &mut State, w: &Widget, send: &app::Sender<Msg>) {
     let double = app::event_clicks();
     if s.tool == Tool::Split {
         if double {
+            // v1.0.1: the first click of a double-click has already split the
+            // note. Take that back, then glue the note that was clicked.
+            let target = match s.split_click.take() {
+                Some(original) => {
+                    let s = &mut *s;
+                    s.history.cancel_last(&mut s.project);
+                    original
+                }
+                None => id,
+            };
             s.change(|p| {
-                p.merge_with_next(id);
+                p.merge_with_next(target);
             });
         } else {
             let before = s.project.clone();
+            s.split_click = None;
             if s.project.split_note(id, t).is_some() {
                 s.history.push(before);
                 s.dirty = true;
+                s.split_click = Some(id);
             }
         }
         return;
@@ -427,10 +440,15 @@ fn drag(s: &mut State, w: &Widget) {
     }
 }
 
-fn release(s: &mut State) {
-    if let Drag::Notes { before, changed: true, .. } = std::mem::replace(&mut s.drag, Drag::None) {
-        s.history.push(*before);
-        s.dirty = true;
+fn release(s: &mut State, send: &app::Sender<Msg>) {
+    match std::mem::replace(&mut s.drag, Drag::None) {
+        // v1.0.1: dragging away and back again is not an edit.
+        Drag::Notes { before, changed: true, .. } if !before.same_content(&s.project) => {
+            s.history.push(*before);
+            s.dirty = true;
+        }
+        Drag::Loop { .. } => send.send(Msg::Seek),
+        _ => {}
     }
 }
 
@@ -489,6 +507,12 @@ pub fn attach_editor(w: &mut Widget, state: Rc<RefCell<State>>, send: app::Sende
         }
     });
     w.handle(move |w, ev| {
+        // v1.0.1: accept focus before borrowing. `take_focus` below re-enters this
+        // handler while the state is borrowed, so focus was always refused and
+        // the arrow keys and Escape never reached the editor.
+        if matches!(ev, Event::Focus | Event::Unfocus) {
+            return true;
+        }
         let Ok(mut s) = state.try_borrow_mut() else { return false };
         match ev {
             Event::Push => {
@@ -496,14 +520,13 @@ pub fn attach_editor(w: &mut Widget, state: Rc<RefCell<State>>, send: app::Sende
                 push(&mut s, w, &send);
             }
             Event::Drag => drag(&mut s, w),
-            Event::Released => release(&mut s),
+            Event::Released => release(&mut s, &send),
             Event::MouseWheel => wheel(&mut s, w),
             Event::KeyDown => {
                 if !key(&mut s) {
                     return false;
                 }
             }
-            Event::Focus | Event::Unfocus => return true,
             Event::Enter => {
                 if let Some(mut win) = w.window() {
                     win.set_cursor(Cursor::Default);

@@ -1,4 +1,4 @@
-# MeloTune User Guide v1.0.0
+# MeloTune User Guide v1.0.1
 
 ## Quick start
 
@@ -39,8 +39,12 @@ Right-click a track to change it. This re-detects notes and drops that track's n
 | Attack | Harder or softer note onset |
 | Split | Click to cut; double-click to glue to the next note |
 
-Formant, vibrato, drift and glide need the Melodic or Polyphonic algorithm.
-The panel on the right edits the same values numerically for all selected notes.
+Formant, vibrato and drift need the Melodic or Polyphonic algorithm; glide needs
+Melodic. On Polyphonic tracks, glue only rejoins notes that you split.
+
+The panel on the right edits the same values numerically. Press **Enter** or click
+elsewhere to apply. With several notes selected, **Pitch** and **Start** move them
+together and keep their spacing; the other boxes set every note to the typed value.
 
 ## Selecting
 
@@ -70,7 +74,9 @@ is selected.
 - Click the ruler to place the playhead; drag it to set a loop range; **Ctrl+L** loops.
 - **Record (Ctrl+R)** adds a new track from the default input (10 minute limit).
 - Projects (`.mtp`) store edits and refer to your WAV files. Keep them together.
-  Recordings are written beside the project when you save.
+  Recordings are written beside the project when you save, and so is a copy of any
+  source file that has since been moved or deleted.
+- 16- and 24-bit export clips above full scale; the status bar tells you when it did.
 - Only open projects you trust: they name audio files to read from your disk.
 
 ## Shortcuts

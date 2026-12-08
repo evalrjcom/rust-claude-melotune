@@ -24,7 +24,7 @@ jobs:
       - run: cargo clippy --locked --all-targets --release -- -D warnings
       - run: cargo test --locked --release
       - run: cargo build --locked --release
-      - run: mkdir dist && cp target/release/melotune dist/melotune_v1.0.0_linux_x86_64
+      - run: mkdir dist && cp target/release/melotune dist/melotune_v1.0.1_linux_x86_64
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -53,7 +53,7 @@ jobs:
       - run: cargo build --locked --release --no-default-features ${{ matrix.features }} --target ${{ matrix.target }}
       - run: |
           mkdir dist
-          copy target/${{ matrix.target }}/release/melotune.exe dist/melotune_v1.0.0_windows_x86_64_${{ matrix.tag }}.exe
+          copy target/${{ matrix.target }}/release/melotune.exe dist/melotune_v1.0.1_windows_x86_64_${{ matrix.tag }}.exe
       - uses: actions/upload-artifact@v4
         with:
           name: windows-${{ matrix.tag }}

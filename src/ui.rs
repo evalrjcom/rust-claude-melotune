@@ -6,10 +6,10 @@ mod editor;
 mod state;
 
 use dialogs::{form, Field};
-use fltk::enums::{Align, Color, FrameType, Shortcut};
+use fltk::enums::{Align, CallbackTrigger, Color, FrameType, Shortcut};
 use fltk::{app, button, dialog, frame, group, menu, prelude::*, valuator, widget::Widget, window};
 use melotune::macros::{self, Snap};
-use melotune::model::{Algorithm, History, Project, HARMONICS};
+use melotune::model::{Algorithm, History, Project, HARMONICS, MAX_TRACKS};
 use melotune::music::{self, Chord, ChordQuality, ScaleKind, TempoPoint, Tuning, NOTE_NAMES};
 use melotune::{analysis, demo, midi, project, render, wav, APP_NAME, VERSION};
 use state::{State, Tool};
@@ -66,8 +66,9 @@ pub enum Msg {
 /// Results from worker threads.
 enum Job {
     Reanalysed(Box<Project>),
-    Loaded { project: Box<Project>, path: Option<PathBuf>, errors: Vec<String>, replace: bool },
-    Rendered { data: Vec<f32>, from: f64, range: (f64, f64), looping: bool },
+    Loaded { project: Box<Project>, path: Option<PathBuf>, errors: Vec<String>, replace: bool, dirty: bool },
+    Rendered { data: Vec<f32>, rate: u32, from: f64, range: (f64, f64), looping: bool },
+    Exported(String),
     Failed(String),
 }
 
@@ -96,6 +97,8 @@ struct App {
     tracks: Widget,
     inspector: Vec<valuator::ValueInput>,
     inspector_title: frame::Frame,
+    /// Notes whose values the inspector is showing.
+    inspected: Vec<u64>,
     status: frame::Frame,
     scrollbar: valuator::Scrollbar,
     snap: menu::Choice,
@@ -131,39 +134,56 @@ fn choose_file(
     (!p.as_os_str().is_empty()).then_some(p)
 }
 
-fn with_extension(mut p: PathBuf, ext: &str) -> PathBuf {
-    if p.extension().is_none() {
-        p.set_extension(ext);
+// v1.0.1: the extension is always the expected one ("song.v2" saved without
+// `.mtp` could not be reopened), and because the file dialog confirmed only the
+// name typed, an existing file under the completed name is confirmed here.
+fn with_extension(p: PathBuf, ext: &str) -> Option<PathBuf> {
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        return Some(p);
     }
-    p
+    let mut name = p.into_os_string();
+    name.push(".");
+    name.push(ext);
+    let p = PathBuf::from(name);
+    let question = || format!("{} exists. Overwrite it?", p.display()).replace('@', "@@");
+    (!p.exists() || confirm(&question())).then_some(p)
 }
 
 /// Reads and analyses files off the UI thread.
-fn load_files(mut base: Project, files: Vec<PathBuf>, algorithm: Algorithm) -> Job {
+fn load_files(mut base: Project, mut files: Vec<PathBuf>, algorithm: Algorithm) -> Job {
+    let is_project = |f: &PathBuf| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("mtp"));
+    // v1.0.1: open the project first, so audio listed before it is not lost.
+    files.sort_by_key(|f| !is_project(f));
     let mut errors = Vec::new();
     let mut opened = None;
-    let mut replace = false;
+    let mut added = false;
     for f in files {
-        if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("mtp")) {
-            match project::load(&f) {
+        if is_project(&f) {
+            let loaded = match opened {
+                Some(_) => Err("only one project can be opened at a time".to_string()),
+                None => project::load(&f).map_err(|e| e.to_string()),
+            };
+            match loaded {
                 Ok(p) => {
                     base = p;
                     opened = Some(f);
-                    replace = true;
                 }
                 Err(e) => errors.push(format!("{}: {e}", f.display())),
             }
             continue;
         }
         let name = f.file_stem().map_or_else(|| "audio".into(), |s| s.to_string_lossy().into_owned());
-        let added = wav::read(&f)
+        let result = wav::read(&f)
             .map_err(|e| e.to_string())
             .and_then(|a| base.add_track(&name, Some(f.clone()), a, algorithm));
-        if let Err(e) = added {
-            errors.push(format!("{}: {e}", f.display()));
+        match result {
+            Ok(_) => added = true,
+            Err(e) => errors.push(format!("{}: {e}", f.display())),
         }
     }
-    Job::Loaded { project: Box::new(base), path: opened, errors, replace }
+    let replace = opened.is_some();
+    // v1.0.1: tracks added on top of an opened project count as unsaved.
+    Job::Loaded { project: Box::new(base), path: opened, errors, replace, dirty: replace && added }
 }
 
 impl App {
@@ -209,6 +229,7 @@ impl App {
     fn refresh(&mut self) {
         let s = self.state.borrow();
         let first = s.selection.iter().min().and_then(|id| s.project.note(*id));
+        self.inspected = s.selection.iter().copied().collect();
         let values: Option<[f64; 12]> = first.map(|n| {
             [
                 f64::from(n.pitch),
@@ -298,7 +319,7 @@ impl App {
                 render::click(&p, &mut data);
             }
             let data = melotune::dsp::resample(&data, p.sample_rate, rate);
-            Job::Rendered { data, from, range, looping }
+            Job::Rendered { data, rate, from, range, looping }
         });
     }
 
@@ -315,12 +336,21 @@ impl App {
                 let name = format!("Recording {}", p.tracks.len() + 1);
                 match p.add_track(&name, None, wav::Audio { sample_rate: rate, samples }, Algorithm::Melodic)
                 {
-                    Ok(_) => {
-                        Job::Loaded { project: Box::new(p), path: None, errors: Vec::new(), replace: false }
-                    }
+                    Ok(_) => Job::Loaded {
+                        project: Box::new(p),
+                        path: None,
+                        errors: Vec::new(),
+                        replace: false,
+                        dirty: false,
+                    },
                     Err(e) => Job::Failed(e),
                 }
             });
+            return;
+        }
+        // v1.0.1: check before recording; a take used to be discarded afterwards.
+        if self.state.borrow().project.tracks.len() >= MAX_TRACKS {
+            alert(&format!("The track limit of {MAX_TRACKS} is reached. Remove a track first."));
             return;
         }
         self.stop();
@@ -338,7 +368,7 @@ impl App {
             self.busy = false;
             self.set_enabled(true);
             match job {
-                Job::Loaded { project, path, errors, replace } => {
+                Job::Loaded { project, path, errors, replace, dirty } => {
                     let first = {
                         let mut s = self.state.borrow_mut();
                         let first = replace || s.project.tracks.is_empty();
@@ -346,7 +376,7 @@ impl App {
                             s.history.clear();
                             s.project = *project;
                             s.path = path;
-                            s.dirty = false;
+                            s.dirty = dirty;
                             s.selection.clear();
                             s.loop_range = None;
                             s.playhead = 0.0;
@@ -373,8 +403,8 @@ impl App {
                     drop(s);
                     self.status("Ready");
                 }
-                Job::Rendered { data, from, range, looping } => {
-                    let rate = audio::output_rate().unwrap_or(44_100);
+                Job::Exported(message) => self.status(&message),
+                Job::Rendered { data, rate, from, range, looping } => {
                     let at = |t: f64| (t * f64::from(rate)) as usize;
                     match audio::Player::start(data, at(from), (at(range.0), at(range.1)), looping) {
                         Ok(p) => {
@@ -412,16 +442,20 @@ impl App {
                 ) else {
                     return;
                 };
-                with_extension(p, "mtp")
+                let Some(p) = with_extension(p, "mtp") else { return };
+                p
             }
         };
         let result = project::save(&mut self.state.borrow_mut().project, &path);
         match result {
             Ok(()) => {
-                let mut s = self.state.borrow_mut();
-                s.path = Some(path);
-                s.dirty = false;
-                drop(s);
+                {
+                    let mut s = self.state.borrow_mut();
+                    let s = &mut *s;
+                    s.history.adopt_paths(&s.project);
+                    s.path = Some(path);
+                    s.dirty = false;
+                }
                 self.status("Saved");
             }
             Err(e) => alert(&format!("Save failed: {e}")),
@@ -480,29 +514,39 @@ impl App {
         ) else {
             return;
         };
-        let path = with_extension(path, "wav");
+        let Some(path) = with_extension(path, "wav") else { return };
         let depth = [wav::Depth::Pcm16, wav::Depth::Pcm24, wav::Depth::Float32][(v[0] as usize).min(2)];
-        let s = self.state.borrow();
+        let (p, active) = {
+            let s = self.state.borrow();
+            (s.project.clone(), (v[1] as usize == 1).then_some(s.active))
+        };
         // Exporting over a source file would destroy the original recording.
-        let target = std::fs::canonicalize(&path).ok();
-        let clobbers = s.project.tracks.iter().any(|t| {
-            t.path.as_ref().is_some_and(|p| target.is_some() && std::fs::canonicalize(p).ok() == target)
-        });
-        if clobbers {
-            drop(s);
+        if project::is_source(&p, &path) {
             alert("That file is the source of a track. Choose a different name.");
             return;
         }
-        let samples = match s.project.tracks.get(s.active) {
-            Some(t) if v[1] as usize == 1 => render::render_track(t, s.project.sample_rate, s.project.a4),
-            _ => render::mix(&s.project),
-        };
-        let audio = wav::Audio { sample_rate: s.project.sample_rate, samples };
-        drop(s);
-        match wav::write(&path, &audio, depth) {
-            Ok(()) => self.status("Exported audio"),
-            Err(e) => alert(&format!("Export failed: {e}")),
-        }
+        // v1.0.1: rendering runs on a worker; long exports froze the window.
+        self.spawn("Exporting...", move || {
+            let samples = match active.and_then(|i| p.tracks.get(i)) {
+                Some(t) => render::render_track(t, p.sample_rate, p.a4),
+                None => render::mix(&p),
+            };
+            if samples.is_empty() {
+                return Job::Failed("Nothing to export: every track is muted or empty.".into());
+            }
+            // v1.0.1: say so when a PCM export had to clip.
+            let clipped = match depth {
+                wav::Depth::Float32 => 0,
+                _ => samples.iter().filter(|v| v.abs() > 1.0).count(),
+            };
+            match wav::write(&path, &wav::Audio { sample_rate: p.sample_rate, samples }, depth) {
+                Ok(()) if clipped > 0 => Job::Exported(format!(
+                    "Exported, but {clipped} samples clipped: lower the track volume or use 32-bit float"
+                )),
+                Ok(()) => Job::Exported("Exported audio".into()),
+                Err(e) => Job::Failed(format!("Export failed: {e}")),
+            }
+        });
     }
 
     fn export_midi(&mut self) {
@@ -514,7 +558,8 @@ impl App {
         ) else {
             return;
         };
-        let result = midi::export(&self.state.borrow().project, &with_extension(path, "mid"));
+        let Some(path) = with_extension(path, "mid") else { return };
+        let result = midi::export(&self.state.borrow().project, &path);
         match result {
             Ok(()) => self.status("Exported MIDI"),
             Err(e) => alert(&format!("Export failed: {e}")),
@@ -869,6 +914,10 @@ impl App {
         }
         match msg {
             Msg::Tick => {
+                // v1.0.1: finish a take automatically when it reaches the limit.
+                if !self.busy && self.recorder.as_ref().is_some_and(audio::Recorder::is_full) {
+                    self.record();
+                }
                 if let Some(p) = &self.player {
                     let t = p.seconds();
                     let done = p.finished();
@@ -920,7 +969,10 @@ impl App {
             Msg::ExportWav => self.export_wav(),
             Msg::ExportMidi => self.export_midi(),
             Msg::Quit => {
-                if self.may_discard() {
+                // v1.0.1: quitting silently lost a running take or unfinished job.
+                let interrupt = (self.recorder.is_none() || confirm("Discard the recording in progress?"))
+                    && (!self.busy || confirm("Work is still in progress. Quit anyway?"));
+                if interrupt && self.may_discard() {
                     self.stop();
                     app::quit();
                     return;
@@ -935,6 +987,9 @@ impl App {
                     s.history.redo(&mut s.project)
                 };
                 s.dirty |= moved;
+                // v1.0.1: a drag in progress would later restore a stale snapshot.
+                s.drag = state::Drag::None;
+                s.split_click = None;
                 s.prune();
             }
             Msg::SelectAll => {
@@ -1030,6 +1085,7 @@ impl App {
                         path: None,
                         errors: Vec::new(),
                         replace: true,
+                        dirty: false,
                     });
                 }
             }
@@ -1055,13 +1111,25 @@ impl App {
             Msg::Scrolled => self.state.borrow_mut().scroll = self.scrollbar.value() / 1000.0,
             Msg::Inspect(i) => {
                 let v = self.inspector[i].value().clamp(INSPECTOR[i].1, INSPECTOR[i].2);
-                let ids: Vec<u64> = self.state.borrow().selection.iter().copied().collect();
+                // v1.0.1: apply to the notes the box was showing. Clicking another
+                // note commits the typed text, and must not edit that other note.
+                let ids = self.inspected.clone();
                 if !ids.is_empty() && v.is_finite() {
                     let f = v as f32;
                     self.state.borrow_mut().change(|p| {
+                        // v1.0.1: with several notes, pitch and start move them
+                        // together instead of collapsing them onto one value.
+                        let shown = ids.iter().min().and_then(|id| p.note(*id)).cloned();
+                        let Some(shown) = shown else { return };
+                        let first_start = ids
+                            .iter()
+                            .filter_map(|id| p.note(*id))
+                            .fold(f64::MAX, |m, n| m.min(n.start));
+                        let shift = (v - shown.start).max(-first_start);
+                        let interval = f - shown.pitch;
                         p.edit(&ids, |n| match i {
-                            0 => n.pitch = f,
-                            1 => n.start = v,
+                            0 => n.pitch += interval,
+                            1 => n.start += shift,
                             2 => n.length = v,
                             3 => n.modulation = f / 100.0,
                             4 => n.drift = f / 100.0,
@@ -1230,7 +1298,9 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
         let mut input = valuator::ValueInput::default();
         input.set_bounds(*min, *max);
         input.set_step(*step, 1);
-        // Typed text is applied on Enter or focus loss.
+        // v1.0.1: apply on Enter or focus loss only. Applying each keystroke
+        // rewrote the text while typing ("0.5" became "0.010.5").
+        input.set_trigger(CallbackTrigger::EnterKey | CallbackTrigger::Release);
         input.set_soft(false);
         input.set_text_size(11);
         input.emit(send, Msg::Inspect(i));
@@ -1309,6 +1379,7 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
         tracks,
         inspector,
         inspector_title,
+        inspected: Vec::new(),
         status,
         scrollbar,
         snap,

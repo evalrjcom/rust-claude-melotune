@@ -175,15 +175,42 @@ fn psola(
 struct Clip {
     start: isize,
     pre: usize,
-    post: usize,
     data: Vec<f32>,
+    // v1.0.1: ramp lengths are separate from the margins (voice edges need none).
+    ramp_in: usize,
+    ramp_out: usize,
 }
 
-/// Mixes with linear ramps over `2 * pre/post`, so adjacent unedited clips sum
-/// back to the original signal exactly.
+/// Extra source samples either side of a segment, and how they are faded.
+#[derive(Clone, Copy)]
+struct Margins {
+    pre: usize,
+    post: usize,
+    ramp_in: usize,
+    ramp_out: usize,
+}
+
+impl Margins {
+    /// Linear crossfades of half-width `pre`/`post` around two boundaries.
+    fn crossfade(pre: usize, post: usize) -> Margins {
+        Margins { pre, post, ramp_in: pre * 2, ramp_out: post * 2 }
+    }
+
+    fn clamped(mut self, from: usize, start: usize, after: usize) -> Margins {
+        let (pre, post) = (self.pre.min(from).min(start), self.post.min(after));
+        // A shortened margin shortens its ramp with it.
+        self.ramp_in = self.ramp_in.min(pre * 2);
+        self.ramp_out = self.ramp_out.min(post * 2);
+        (self.pre, self.post) = (pre, post);
+        self
+    }
+}
+
+/// Mixes with linear ramps, so adjacent unedited clips sum back to the original
+/// signal exactly.
 fn place(out: &mut [f32], clip: &Clip) {
     let n = clip.data.len();
-    let (fin, fout) = (clip.pre * 2, clip.post * 2);
+    let (fin, fout) = (clip.ramp_in, clip.ramp_out);
     for (i, v) in clip.data.iter().enumerate() {
         let j = clip.start - clip.pre as isize + i as isize;
         if j < 0 || j as usize >= out.len() {
@@ -207,20 +234,19 @@ fn plain_clip(
     to: usize,
     start: usize,
     out_len: usize,
-    x: usize,
+    margins: Margins,
     rate: u32,
 ) -> Clip {
-    let pre = x.min(from).min(start);
-    let post = x.min(audio.len().saturating_sub(to));
+    let m = margins.clamped(from, start, audio.len().saturating_sub(to));
     let data = if out_len == to - from {
-        audio[from - pre..to + post].to_vec()
+        audio[from - m.pre..to + m.post].to_vec()
     } else {
-        dsp::wsola(&audio[from - pre..to + post], out_len + pre + post, rate)
+        dsp::wsola(&audio[from - m.pre..to + m.post], out_len + m.pre + m.post, rate)
     };
-    Clip { start: start as isize, pre, post, data }
+    Clip { start: start as isize, pre: m.pre, data, ramp_in: m.ramp_in, ramp_out: m.ramp_out }
 }
 
-fn note_clip(track: &Track, note: &Note, prev: Option<&Note>, rate: u32, a4: f32, xf: usize) -> Clip {
+fn note_clip(track: &Track, note: &Note, prev: Option<&Note>, rate: u32, a4: f32, margins: Margins) -> Clip {
     let a = &track.analysis;
     let sr = f64::from(rate);
     let (audio, f0, sibilant, offset): (&[f32], &[f32], &[bool], usize) =
@@ -234,8 +260,10 @@ fn note_clip(track: &Track, note: &Note, prev: Option<&Note>, rate: u32, a4: f32
     let out_len =
         if note.timing_edited(rate) { (note.length * sr).round().max(1.0) as usize } else { to - from };
     let src = Source { audio, f0, sibilant, hop: a.hop.max(1) };
-    let pre = xf.min(from).min(start);
-    let post = xf.min(audio.len() - to);
+    let m = margins.clamped(from, start, audio.len() - to);
+    let (pre, post) = (m.pre, m.post);
+    let clip_of =
+        |data: Vec<f32>| Clip { start: start as isize, pre, data, ramp_in: m.ramp_in, ramp_out: m.ramp_out };
     let periodic = matches!(track.algorithm, Algorithm::Melodic | Algorithm::Polyphonic);
     let sib_gain = db(note.sibilant_db);
 
@@ -259,12 +287,21 @@ fn note_clip(track: &Track, note: &Note, prev: Option<&Note>, rate: u32, a4: f32
             psola(&src, from, to - from, out_len, pre, post, rate, a4, note.formant, sib_gain, target);
         // Overlapping grains partly cancel on large shifts; restore the note's level.
         let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt();
-        let (want, got) = (rms(&audio[from..to]), rms(&data[pre..pre + out_len]));
-        if got > 1e-6 && note.sibilant_db.abs() < 1e-4 {
+        // v1.0.1: sibilants are left out of the measurement instead of disabling
+        // the makeup, so de-essing a shifted note no longer changes its level.
+        let speed = (to - from) as f64 / out_len.max(1) as f64;
+        let tonal = |x: &[f32], at: &dyn Fn(usize) -> f64| {
+            let v: Vec<f32> =
+                x.iter().enumerate().filter(|(i, _)| !src.is_sibilant(at(*i))).map(|(_, v)| *v).collect();
+            rms(&v)
+        };
+        let want = tonal(&audio[from..to], &|i| (from + i) as f64);
+        let got = tonal(&data[pre..pre + out_len], &|i| from as f64 + i as f64 * speed);
+        if got > 1e-6 {
             let makeup = (want / got).clamp(0.5, 2.0);
             data.iter_mut().for_each(|v| *v *= makeup);
         }
-        Clip { start: start as isize, pre, post, data }
+        clip_of(data)
     } else if !periodic && (note.pitch - note.pitch_orig).abs() > 1e-4 {
         // Stretch by the pitch ratio, then resample back to the wanted length.
         let ratio = f64::from(2f32.powf((note.pitch - note.pitch_orig) / 12.0));
@@ -272,9 +309,9 @@ fn note_clip(track: &Track, note: &Note, prev: Option<&Note>, rate: u32, a4: f32
         let seg = &audio[from - pre..to + post];
         let stretched = dsp::wsola(seg, ((want as f64 * ratio) as usize).max(1), rate);
         let data = (0..want).map(|i| dsp::sample_at(&stretched, i as f64 * ratio)).collect();
-        Clip { start: start as isize, pre, post, data }
+        clip_of(data)
     } else {
-        let mut c = plain_clip(audio, from, to, start, out_len, xf, rate);
+        let mut c = plain_clip(audio, from, to, start, out_len, m, rate);
         if note.sibilant_db.abs() > 1e-4 {
             let speed = (to - from) as f64 / out_len.max(1) as f64;
             for (i, v) in c.data.iter_mut().enumerate() {
@@ -366,20 +403,52 @@ pub fn render_track(track: &Track, rate: u32, a4: f32) -> Vec<f32> {
                     }
                 }
             } else {
-                for n in parts {
+                // v1.0.1: the voice buffer already ramps in and out over 10 ms
+                // outside the note. Keep all of it, and crossfade only where the
+                // user split a voice (edits used to drop the note's edges).
+                let ramp = rate as usize / 100;
+                for n in &parts {
+                    let joined_before = parts.iter().any(|o| o.src_end == n.src_start);
+                    let joined_after = parts.iter().any(|o| o.src_start == n.src_end);
+                    let margins = Margins {
+                        pre: if joined_before { xf } else { ramp },
+                        post: if joined_after { xf } else { ramp },
+                        ramp_in: if joined_before { xf * 2 } else { 0 },
+                        ramp_out: if joined_after { xf * 2 } else { 0 },
+                    };
                     // Note positions are absolute; clips read from the voice buffer.
-                    place(&mut out, &note_clip(track, n, None, rate, a4, xf));
+                    place(&mut out, &note_clip(track, n, None, rate, a4, margins));
                 }
             }
         }
     } else {
+        // v1.0.1: a crossfade may not be wider than half of either neighbour,
+        // otherwise three clips overlap around very short gaps.
+        let width = |a: usize, b: usize| xf.min(a / 2).min(b / 2);
+        let note_len = |n: &Note| n.src_end - n.src_start;
+        let gap_len = |a: &Note, b: &Note| b.src_start.saturating_sub(a.src_end);
+        let before: Vec<usize> = (0..order.len())
+            .map(|i| match i.checked_sub(1).map(|j| order[j]) {
+                Some(p) if gap_len(p, order[i]) == 0 => width(note_len(p), note_len(order[i])),
+                Some(p) => width(gap_len(p, order[i]), note_len(order[i])),
+                None => width(order[i].src_start, note_len(order[i])),
+            })
+            .collect();
+        let after: Vec<usize> = (0..order.len())
+            .map(|i| match order.get(i + 1) {
+                Some(next) if gap_len(order[i], next) == 0 => width(note_len(order[i]), note_len(next)),
+                Some(next) => width(note_len(order[i]), gap_len(order[i], next)),
+                None => width(note_len(order[i]), src.len().saturating_sub(order[i].src_end)),
+            })
+            .collect();
         // Audio between notes (breaths, room tone) follows the notes around it.
-        let mut gap = |from: usize, to: usize, start: f64, end: f64| {
+        let mut gap = |from: usize, to: usize, start: f64, end: f64, pre: usize, post: usize| {
             if to > from && to <= src.len() && end > start {
                 let s = (start * sr).round().max(0.0) as usize;
                 let l = ((end - start) * sr).round() as usize;
                 if l > 0 {
-                    place(&mut out, &plain_clip(src, from, to, s, l, xf, rate));
+                    let margins = Margins::crossfade(pre, post);
+                    place(&mut out, &plain_clip(src, from, to, s, l, margins, rate));
                 }
             }
         };
@@ -387,18 +456,21 @@ pub fn render_track(track: &Track, rate: u32, a4: f32) -> Vec<f32> {
             (Some(first), Some(last)) => {
                 let lead = first.src_start as f64 / sr;
                 let skip = (lead - first.start).max(0.0);
-                gap((skip * sr) as usize, first.src_start, (first.start - lead).max(0.0), first.start);
+                let from = (skip * sr) as usize;
+                gap(from, first.src_start, (first.start - lead).max(0.0), first.start, 0, before[0]);
                 let tail = src.len().saturating_sub(last.src_end) as f64 / sr;
-                gap(last.src_end, src.len(), last.end(), (last.end() + tail).min(len as f64 / sr));
+                let end = (last.end() + tail).min(len as f64 / sr);
+                gap(last.src_end, src.len(), last.end(), end, after[order.len() - 1], 0);
             }
-            _ => gap(0, src.len(), 0.0, src.len() as f64 / sr),
+            _ => gap(0, src.len(), 0.0, src.len() as f64 / sr, 0, 0),
         }
-        for w in order.windows(2) {
-            gap(w[0].src_end, w[1].src_start, w[0].end(), w[1].start);
+        for (i, w) in order.windows(2).enumerate() {
+            gap(w[0].src_end, w[1].src_start, w[0].end(), w[1].start, after[i], before[i + 1]);
         }
         for (i, n) in order.iter().enumerate() {
             let prev = i.checked_sub(1).map(|j| order[j]);
-            place(&mut out, &note_clip(track, n, prev, rate, a4, xf));
+            let margins = Margins::crossfade(before[i], after[i]);
+            place(&mut out, &note_clip(track, n, prev, rate, a4, margins));
         }
     }
     apply_sound(track, out, rate, a4)

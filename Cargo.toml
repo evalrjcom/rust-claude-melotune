@@ -1,8 +1,8 @@
 [package]
 name = "melotune"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
-description = "MeloTune v1.0.0 - note-based pitch and time editor (Rust + FLTK)"
+description = "MeloTune v1.0.1 - note-based pitch and time editor (Rust + FLTK)"
 publish = false
 
 [lib]
@@ -11,7 +11,7 @@ path = "src/lib.rs"
 
 [[bin]]
 name = "melotune"
-path = "src/melotune_v1.0.0.rs"
+path = "src/melotune_v1.0.1.rs"
 
 [features]
 default = ["bundled"]

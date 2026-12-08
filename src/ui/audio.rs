@@ -109,6 +109,7 @@ impl Player {
 pub struct Recorder {
     _stream: Stream,
     buffer: Arc<Mutex<Vec<f32>>>,
+    limit: usize,
     pub rate: u32,
 }
 
@@ -159,7 +160,12 @@ impl Recorder {
             f => Err(format!("unsupported device format {f}")),
         }?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Recorder { _stream: stream, buffer, rate })
+        Ok(Recorder { _stream: stream, buffer, limit, rate })
+    }
+
+    // v1.0.1: lets the UI finish a take that hit the length limit.
+    pub fn is_full(&self) -> bool {
+        self.buffer.try_lock().is_ok_and(|b| b.len() >= self.limit)
     }
 
     pub fn finish(self) -> Vec<f32> {

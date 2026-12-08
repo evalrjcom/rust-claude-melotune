@@ -303,3 +303,99 @@ fn polyphonic_demo_has_few_ghost_notes() {
     let ghosts = long.iter().filter(|m| !wanted.contains(m)).count();
     assert!(ghosts <= 2, "{long:?}");
 }
+
+// ---- v1.0.1 regression tests ----
+
+fn ids(p: &Project, t: usize) -> Vec<u64> {
+    p.tracks[t].notes.iter().map(|n| n.id).collect()
+}
+
+fn max_difference(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).fold(0.0, |m, (x, y)| m.max((x - y).abs()))
+}
+
+#[test]
+fn an_inaudible_edit_leaves_every_track_unchanged() {
+    let base = demo::project();
+    for i in 0..base.tracks.len() {
+        let mut p = base.clone();
+        let all = ids(&p, i);
+        p.edit(&all, |n| n.gain_db = 0.0002);
+        let out = render::render_track(&p.tracks[i], p.sample_rate, p.a4);
+        let diff = max_difference(&out, &p.tracks[i].audio.samples);
+        assert!(diff < 1e-4, "{}: {diff}", p.tracks[i].name);
+    }
+}
+
+#[test]
+fn separating_a_note_is_not_an_edit() {
+    let base = demo::project();
+    for id in base.tracks.iter().flat_map(|t| t.notes.iter().map(|n| n.id)) {
+        for k in [0.3137, 0.5, 0.8123] {
+            let mut p = base.clone();
+            let n = p.note(id).unwrap().clone();
+            if let Some(right) = p.split_note(id, n.start + n.length * k) {
+                assert!(!p.note(id).unwrap().is_edited(p.sample_rate), "left of {id} at {k}");
+                assert!(!p.note(right).unwrap().is_edited(p.sample_rate), "right of {id} at {k}");
+            }
+        }
+    }
+}
+
+#[test]
+fn source_audio_is_never_overwritten_and_a_missing_one_is_rewritten() {
+    let d = temp("guard");
+    let src = d.join("vocal.wav");
+    wav::write(&src, &two_notes(), Depth::Pcm16).unwrap();
+    let original = std::fs::read(&src).unwrap();
+    let mut p = Project::default();
+    p.add_track("v", Some(src.clone()), wav::read(&src).unwrap(), Algorithm::Melodic).unwrap();
+    assert!(project::save(&mut p, &src).is_err());
+    assert!(midi::export(&p, &src).is_err());
+    assert_eq!(std::fs::read(&src).unwrap(), original);
+
+    std::fs::remove_file(&src).unwrap();
+    let file = d.join("song.mtp");
+    project::save(&mut p, &file).unwrap();
+    assert_eq!(project::load(&file).unwrap().tracks[0].notes, p.tracks[0].notes);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn midi_names_stay_utf8_and_overlapping_notes_do_not_cut_each_other() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    p.tracks[0].name = "é".repeat(80);
+    // Same pitch, second note starting inside the first.
+    let all = ids(&p, 0);
+    p.edit(&all[..1], |n| (n.pitch, n.start, n.length) = (60.0, 0.0, 1.0));
+    p.edit(&all[1..], |n| (n.pitch, n.start, n.length) = (60.0, 0.5, 1.0));
+    let m = midi::encode(&p);
+    let i = m.windows(2).position(|w| w == [0xFF, 0x03]).unwrap();
+    assert!(std::str::from_utf8(&m[i + 3..i + 3 + usize::from(m[i + 2])]).is_ok());
+    let events: Vec<u8> =
+        m.windows(2).filter(|w| (w[0] == 0x90 || w[0] == 0x80) && w[1] == 60).map(|w| w[0]).collect();
+    assert_eq!(events, [0x90, 0x80, 0x90, 0x80]);
+}
+
+#[test]
+fn unchanged_content_is_recognised() {
+    let p = demo::project();
+    let mut q = p.clone();
+    assert!(p.same_content(&q));
+    let all = ids(&q, 0);
+    q.edit(&all, |n| n.pitch += 0.0);
+    assert!(p.same_content(&q));
+    q.edit(&all, |n| n.pitch += 0.1);
+    assert!(!p.same_content(&q));
+}
+
+#[test]
+fn chords_load_in_time_order() {
+    let d = temp("chords");
+    let file = d.join("c.mtp");
+    std::fs::write(&file, "MELOTUNE 1\nrate 44100\nchord 4 5 0\nchord -1 0 0\n").unwrap();
+    let times: Vec<f64> = project::load(&file).unwrap().chords.iter().map(|c| c.time).collect();
+    assert_eq!(times, [0.0, 4.0]);
+    std::fs::remove_dir_all(d).unwrap();
+}

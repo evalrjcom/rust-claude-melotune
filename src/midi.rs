@@ -64,17 +64,34 @@ pub fn encode(project: &Project) -> Vec<u8> {
         let drums = !t.algorithm.is_pitched();
         let channel: u8 = if drums { 9 } else { [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15][i % 15] };
         let mut name = vec![0xFF, 0x03];
-        let label: Vec<u8> = t.name.bytes().take(127).collect();
+        // v1.0.1: cut long names between characters, not inside one.
+        let mut cut = t.name.len().min(127);
+        while !t.name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let label = &t.name.as_bytes()[..cut];
         name.push(label.len() as u8);
-        name.extend(label);
+        name.extend_from_slice(label);
         let mut events = vec![(0, 0, name)];
+        let mut played: Vec<(u8, u32, u32, u8)> = Vec::new();
         for n in t.notes.iter().filter(|n| !n.muted) {
             let key = if drums { 38 } else { n.pitch.round().clamp(0.0, 127.0) as u8 };
             let velocity =
                 (127.0 + 2.0 * (20.0 * n.rms.max(1e-5).log10() + n.gain_db)).clamp(1.0, 127.0) as u8;
             let on = tick(n.start);
+            played.push((key, on, tick(n.end()).max(on + 1), velocity));
+        }
+        // v1.0.1: where notes of one pitch overlap, end the earlier one at the
+        // next onset; otherwise its note-off silenced the later note.
+        played.sort_unstable();
+        played.dedup_by_key(|n| (n.0, n.1));
+        for i in 0..played.len() {
+            let (key, on, mut off, velocity) = played[i];
+            if let Some(next) = played.get(i + 1).filter(|n| n.0 == key) {
+                off = off.min(next.1);
+            }
             events.push((on, 2, vec![0x90 | channel, key, velocity]));
-            events.push((tick(n.end()).max(on + 1), 1, vec![0x80 | channel, key, 0]));
+            events.push((off, 1, vec![0x80 | channel, key, 0]));
         }
         chunks.push(chunk(events));
     }
@@ -88,6 +105,7 @@ pub fn encode(project: &Project) -> Vec<u8> {
 }
 
 pub fn export(project: &Project, path: &Path) -> io::Result<()> {
+    crate::project::guard_source(project, path)?; // v1.0.1: never overwrite a take
     let data = encode(project);
     crate::project::atomic_write(path, |f| f.write_all(&data))
 }
