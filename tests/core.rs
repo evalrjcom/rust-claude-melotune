@@ -399,3 +399,122 @@ fn chords_load_in_time_order() {
     assert_eq!(times, [0.0, 4.0]);
     std::fs::remove_dir_all(d).unwrap();
 }
+
+// ---- v1.1.0 ----
+
+use melotune::progress::{parallel_map, Monitor};
+use melotune::recovery::{self, Autosave};
+use melotune::ring::Ring;
+
+#[test]
+fn parallel_map_keeps_order_and_honours_cancel() {
+    let m = Monitor::default();
+    for block in [1, 7, 1000, usize::MAX] {
+        let out = parallel_map(513, block, &m, |i| i * 2).unwrap();
+        assert_eq!(out, (0..513).map(|i| i * 2).collect::<Vec<_>>(), "block {block}");
+    }
+    assert_eq!(parallel_map(0, 8, &m, |i| i), Some(Vec::new()));
+    m.cancel();
+    assert_eq!(parallel_map(100, 1, &m, |i| i), None);
+}
+
+#[test]
+fn cancelled_work_leaves_the_project_alone() {
+    let m = Monitor::default();
+    m.cancel();
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let before = p.clone();
+    for alg in Algorithm::ALL {
+        let added = p.add_track_with("x", None, two_notes(), alg, &m);
+        assert_eq!(added, Err(melotune::model::CANCELLED.into()), "{alg:?}");
+        assert!(!p.set_algorithm_with(0, alg, &m));
+    }
+    assert!(p.same_content(&before));
+    assert_eq!(render::mix_with(&p, &m), None);
+    assert_eq!(melotune::dsp::resample_with(&[0.0; 100], 44_100, 48_000, &m), None);
+}
+
+#[test]
+fn ring_passes_samples_between_threads_without_loss_or_reordering() {
+    const N: usize = 200_000;
+    let ring = std::sync::Arc::new(Ring::new(256));
+    let producer = {
+        let ring = ring.clone();
+        std::thread::spawn(move || {
+            for i in 0..N {
+                ring.push(i as f32);
+            }
+        })
+    };
+    let mut got = Vec::new();
+    while !producer.is_finished() {
+        ring.drain_into(&mut got);
+    }
+    producer.join().unwrap();
+    ring.drain_into(&mut got);
+    assert_eq!(got.len() + ring.dropped(), N, "every sample is delivered or counted");
+    assert!(got.windows(2).all(|w| w[0] < w[1]), "order is preserved");
+}
+
+#[test]
+fn ring_counts_overflow() {
+    let ring = Ring::new(4);
+    (0..10).for_each(|i| ring.push(i as f32));
+    let mut got = Vec::new();
+    ring.drain_into(&mut got);
+    assert_eq!((got, ring.dropped()), (vec![0.0, 1.0, 2.0, 3.0], 6));
+}
+
+#[test]
+fn crashed_session_can_be_recovered_and_a_clean_one_leaves_nothing() {
+    let root = temp("recovery");
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    p.tracks[0].notes[0].pitch += 1.0;
+
+    let mut session = Autosave::create(&root).unwrap();
+    let origin = root.join("song.mtp");
+    session.write(&p, Some(&origin)).unwrap();
+    session.write(&p, Some(&origin)).unwrap();
+    assert!(p.tracks[0].path.is_none(), "autosave must not change the live project");
+    assert!(recovery::orphans(&root).is_empty(), "a running session is not an orphan");
+
+    drop(session); // what remains after a crash: files on disk, lock released
+    let found = recovery::orphans(&root);
+    assert_eq!(found.len(), 1);
+    let takes = std::fs::read_dir(&found[0].dir)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "wav"))
+        .count();
+    assert_eq!(takes, 1, "each take is copied once");
+    assert_eq!(found[0].origin(), Some(origin));
+    let restored = project::load(&found[0].project()).unwrap();
+    assert_eq!(restored.tracks[0].notes, p.tracks[0].notes);
+    found.into_iter().for_each(|o| o.discard());
+
+    let mut clean = Autosave::create(&root).unwrap();
+    clean.write(&p, None).unwrap();
+    clean.clear();
+    drop(clean);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn curve_cache_follows_edits() {
+    let p = project_with(two_notes(), Algorithm::Melodic);
+    let t = &p.tracks[0];
+    let mut cache = render::CurveCache::default();
+    let mut note = t.notes[0].clone();
+    let first = cache.get(&t.analysis, &note, SR, 440.0);
+    assert!(std::rc::Rc::ptr_eq(&first, &cache.get(&t.analysis, &note, SR, 440.0)));
+    for edit in 0..4 {
+        match edit {
+            0 => note.pitch += 1.0,
+            1 => note.drift = 0.2,
+            2 => note.modulation = 0.0,
+            _ => note.src_end -= 4096,
+        }
+        let cached = cache.get(&t.analysis, &note, SR, 440.0);
+        assert_eq!(*cached, render::target_curve(&t.analysis, &note, SR, 440.0), "edit {edit}");
+    }
+}

@@ -2,12 +2,15 @@
 
 use crate::analysis::{self, Analysis};
 use crate::music::{Chord, Scale, TempoMap};
+use crate::progress::Monitor;
 use crate::wav::Audio;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const MAX_TRACKS: usize = 64;
 pub const HARMONICS: usize = 16;
+/// Error text of a cancelled operation.
+pub const CANCELLED: &str = "cancelled";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Algorithm {
@@ -241,18 +244,30 @@ impl Project {
         &mut self,
         name: &str,
         path: Option<PathBuf>,
+        audio: Audio,
+        algorithm: Algorithm,
+    ) -> Result<usize, String> {
+        self.add_track_with(name, path, audio, algorithm, &Monitor::default())
+    }
+
+    /// `add_track` that reports progress and can be cancelled (v1.1.0). The
+    /// project is unchanged when it returns an error.
+    pub fn add_track_with(
+        &mut self,
+        name: &str,
+        path: Option<PathBuf>,
         mut audio: Audio,
         algorithm: Algorithm,
+        monitor: &Monitor,
     ) -> Result<usize, String> {
         if self.tracks.len() >= MAX_TRACKS {
             return Err(format!("track limit of {MAX_TRACKS} reached"));
         }
-        if self.tracks.is_empty() {
-            self.sample_rate = audio.sample_rate;
-        } else {
-            resample_to(&mut audio, self.sample_rate)?;
-        }
-        let (analysis, mut notes) = analysis::analyze(&audio, algorithm, self.a4);
+        let rate = if self.tracks.is_empty() { audio.sample_rate } else { self.sample_rate };
+        resample_to(&mut audio, rate, monitor)?;
+        let (analysis, mut notes) =
+            analysis::analyze_with(&audio, algorithm, self.a4, monitor).ok_or(CANCELLED)?;
+        self.sample_rate = rate;
         for n in &mut notes {
             n.id = self.new_id();
         }
@@ -274,9 +289,16 @@ impl Project {
 
     /// Re-runs analysis with another algorithm, discarding note edits.
     pub fn set_algorithm(&mut self, track: usize, algorithm: Algorithm) {
+        self.set_algorithm_with(track, algorithm, &Monitor::default());
+    }
+
+    /// Returns false, leaving the project unchanged, when cancelled.
+    pub fn set_algorithm_with(&mut self, track: usize, algorithm: Algorithm, monitor: &Monitor) -> bool {
         let a4 = self.a4;
-        let Some(audio) = self.tracks.get(track).map(|t| t.audio.clone()) else { return };
-        let (analysis, mut notes) = analysis::analyze(&audio, algorithm, a4);
+        let Some(audio) = self.tracks.get(track).map(|t| t.audio.clone()) else { return false };
+        let Some((analysis, mut notes)) = analysis::analyze_with(&audio, algorithm, a4, monitor) else {
+            return false;
+        };
         for n in &mut notes {
             n.id = self.new_id();
         }
@@ -284,6 +306,7 @@ impl Project {
         t.algorithm = algorithm;
         t.analysis = Arc::new(analysis);
         t.notes = notes;
+        true
     }
 
     pub fn find(&self, id: u64) -> Option<(usize, usize)> {
@@ -403,7 +426,7 @@ impl Project {
 
 /// Converts `audio` to `rate`, refusing results that would exhaust memory.
 // v1.0.1: an 8 kHz file in a 384 kHz project used to grow 48-fold unchecked.
-pub fn resample_to(audio: &mut Audio, rate: u32) -> Result<(), String> {
+pub fn resample_to(audio: &mut Audio, rate: u32, monitor: &Monitor) -> Result<(), String> {
     if audio.sample_rate == rate {
         return Ok(());
     }
@@ -411,7 +434,8 @@ pub fn resample_to(audio: &mut Audio, rate: u32) -> Result<(), String> {
     if wanted > 2 * crate::wav::MAX_FRAMES as u64 {
         return Err("audio is too long to convert to the project sample rate".into());
     }
-    audio.samples = crate::dsp::resample(&audio.samples, audio.sample_rate, rate);
+    audio.samples =
+        crate::dsp::resample_with(&audio.samples, audio.sample_rate, rate, monitor).ok_or(CANCELLED)?;
     audio.sample_rate = rate;
     Ok(())
 }

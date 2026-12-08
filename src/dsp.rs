@@ -1,5 +1,6 @@
 //! FFT, windows, STFT, interpolation and WSOLA time stretching.
 
+use crate::progress::{parallel_map, Monitor};
 use std::f32::consts::PI;
 
 /// Iterative radix-2 FFT with precomputed twiddles. `n` must be a power of two.
@@ -218,30 +219,34 @@ pub fn median(values: &[f32]) -> f32 {
 
 /// Band-limited (windowed sinc) sample-rate conversion.
 pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
+    resample_with(x, from, to, &Monitor::default()).unwrap_or_default()
+}
+
+/// `resample` on every core; `None` when cancelled (v1.1.0).
+pub fn resample_with(x: &[f32], from: u32, to: u32, monitor: &Monitor) -> Option<Vec<f32>> {
     if from == to || x.is_empty() || from == 0 || to == 0 {
-        return x.to_vec();
+        return Some(x.to_vec());
     }
     const TAPS: i64 = 16;
     let step = f64::from(from) / f64::from(to);
     let cutoff = (1.0 / step).min(1.0);
     let len = ((x.len() as f64) / step).round() as usize;
-    (0..len)
-        .map(|i| {
-            let t = i as f64 * step;
-            let c = t.floor() as i64;
-            let (mut acc, mut norm) = (0.0f64, 0.0f64);
-            for j in c - TAPS + 1..=c + TAPS {
-                let d = t - j as f64;
-                let a = std::f64::consts::PI * d * cutoff;
-                let sinc = if a.abs() < 1e-9 { 1.0 } else { a.sin() / a };
-                let w = sinc * (0.5 + 0.5 * (std::f64::consts::PI * d / TAPS as f64).cos());
-                let v = if j >= 0 && (j as usize) < x.len() { x[j as usize] } else { 0.0 };
-                acc += w * f64::from(v);
-                norm += w;
-            }
-            (acc / norm.max(1e-9)) as f32
-        })
-        .collect()
+    monitor.stage("Converting sample rate", len);
+    parallel_map(len, 8192, monitor, |i| {
+        let t = i as f64 * step;
+        let c = t.floor() as i64;
+        let (mut acc, mut norm) = (0.0f64, 0.0f64);
+        for j in c - TAPS + 1..=c + TAPS {
+            let d = t - j as f64;
+            let a = std::f64::consts::PI * d * cutoff;
+            let sinc = if a.abs() < 1e-9 { 1.0 } else { a.sin() / a };
+            let w = sinc * (0.5 + 0.5 * (std::f64::consts::PI * d / TAPS as f64).cos());
+            let v = if j >= 0 && (j as usize) < x.len() { x[j as usize] } else { 0.0 };
+            acc += w * f64::from(v);
+            norm += w;
+        }
+        (acc / norm.max(1e-9)) as f32
+    })
 }
 
 #[cfg(test)]

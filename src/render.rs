@@ -5,6 +5,10 @@ use crate::analysis::Analysis;
 use crate::dsp;
 use crate::model::{Algorithm, Note, Project, Track};
 use crate::music;
+use crate::progress::Monitor;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 fn db(v: f32) -> f32 {
     10f32.powf(v / 20.0)
@@ -68,6 +72,56 @@ pub fn target_curve(a: &Analysis, note: &Note, rate: u32, a4: f32) -> Vec<f32> {
             note.pitch + drift * note.drift + (dev[i] - drift) * note.modulation
         })
         .collect()
+}
+
+/// Everything `target_curve` reads; equal keys give equal curves.
+#[derive(PartialEq)]
+struct CurveKey {
+    analysis: *const Analysis,
+    range: (usize, usize),
+    voice: Option<usize>,
+    shape: [f32; 4],
+    rate: u32,
+    a4: f32,
+}
+
+/// Remembers pitch curves between redraws (v1.1.0). During playback the editor
+/// repaints 25 times a second, and the curves rarely change.
+#[derive(Default)]
+pub struct CurveCache {
+    curves: HashMap<u64, CachedCurve>,
+}
+
+struct CachedCurve {
+    key: CurveKey,
+    /// Keeps the address in the key from being reused by another analysis.
+    _analysis: Weak<Analysis>,
+    curve: Rc<Vec<f32>>,
+}
+
+impl CurveCache {
+    const LIMIT: usize = 20_000;
+
+    pub fn get(&mut self, a: &Arc<Analysis>, note: &Note, rate: u32, a4: f32) -> Rc<Vec<f32>> {
+        let key = CurveKey {
+            analysis: Arc::as_ptr(a),
+            range: (note.src_start, note.src_end),
+            voice: note.voice,
+            shape: [note.pitch_orig, note.pitch, note.drift, note.modulation],
+            rate,
+            a4,
+        };
+        if let Some(cached) = self.curves.get(&note.id).filter(|c| c.key == key) {
+            return cached.curve.clone();
+        }
+        if self.curves.len() >= Self::LIMIT {
+            self.curves.clear();
+        }
+        let curve = Rc::new(target_curve(a, note, rate, a4));
+        let cached = CachedCurve { key, _analysis: Arc::downgrade(a), curve: curve.clone() };
+        self.curves.insert(note.id, cached);
+        curve
+    }
 }
 
 /// Pitch marks: one per period, aligned to local waveform peaks.
@@ -378,9 +432,15 @@ fn apply_sound(track: &Track, out: Vec<f32>, rate: u32, a4: f32) -> Vec<f32> {
 
 /// Renders one track. An unedited track is returned bit-for-bit.
 pub fn render_track(track: &Track, rate: u32, a4: f32) -> Vec<f32> {
+    render_track_with(track, rate, a4, &Monitor::default()).unwrap_or_default()
+}
+
+/// `render_track` counting one progress step per note; `None` when cancelled.
+fn render_track_with(track: &Track, rate: u32, a4: f32, monitor: &Monitor) -> Option<Vec<f32>> {
     let src = &track.audio.samples;
     if track.notes.iter().all(|n| !n.is_edited(rate)) {
-        return apply_sound(track, src.clone(), rate, a4);
+        monitor.advance(track.notes.len());
+        return Some(apply_sound(track, src.clone(), rate, a4));
     }
     let sr = f64::from(rate);
     let len = track.notes.iter().map(|n| (n.end() * sr).ceil() as usize).fold(src.len(), usize::max);
@@ -408,6 +468,10 @@ pub fn render_track(track: &Track, rate: u32, a4: f32) -> Vec<f32> {
                 // user split a voice (edits used to drop the note's edges).
                 let ramp = rate as usize / 100;
                 for n in &parts {
+                    if monitor.cancelled() {
+                        return None;
+                    }
+                    monitor.advance(1);
                     let joined_before = parts.iter().any(|o| o.src_end == n.src_start);
                     let joined_after = parts.iter().any(|o| o.src_start == n.src_end);
                     let margins = Margins {
@@ -468,12 +532,16 @@ pub fn render_track(track: &Track, rate: u32, a4: f32) -> Vec<f32> {
             gap(w[0].src_end, w[1].src_start, w[0].end(), w[1].start, after[i], before[i + 1]);
         }
         for (i, n) in order.iter().enumerate() {
+            if monitor.cancelled() {
+                return None;
+            }
+            monitor.advance(1);
             let prev = i.checked_sub(1).map(|j| order[j]);
             let margins = Margins::crossfade(before[i], after[i]);
             place(&mut out, &note_clip(track, n, prev, rate, a4, margins));
         }
     }
-    apply_sound(track, out, rate, a4)
+    Some(apply_sound(track, out, rate, a4))
 }
 
 pub fn audible(project: &Project, index: usize) -> bool {
@@ -483,12 +551,18 @@ pub fn audible(project: &Project, index: usize) -> bool {
 
 /// Mono mix of all audible tracks.
 pub fn mix(project: &Project) -> Vec<f32> {
+    mix_with(project, &Monitor::default()).unwrap_or_default()
+}
+
+/// `mix` that reports progress and returns `None` when cancelled (v1.1.0).
+pub fn mix_with(project: &Project, monitor: &Monitor) -> Option<Vec<f32>> {
+    monitor.stage("Rendering", project.tracks.iter().map(|t| t.notes.len()).sum());
     let mut out: Vec<f32> = Vec::new();
     for (i, t) in project.tracks.iter().enumerate() {
         if !audible(project, i) {
             continue;
         }
-        let r = render_track(t, project.sample_rate, project.a4);
+        let r = render_track_with(t, project.sample_rate, project.a4, monitor)?;
         if r.len() > out.len() {
             out.resize(r.len(), 0.0);
         }
@@ -497,7 +571,7 @@ pub fn mix(project: &Project) -> Vec<f32> {
             *o += v * g;
         }
     }
-    out
+    (!monitor.cancelled()).then_some(out)
 }
 
 /// Metronome click track aligned to the tempo map.

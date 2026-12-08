@@ -1,4 +1,4 @@
-# MeloTune User Guide v1.0.1
+# MeloTune User Guide v1.1.0
 
 ## Quick start
 
@@ -78,6 +78,20 @@ is selected.
   source file that has since been moved or deleted.
 - 16- and 24-bit export clips above full scale; the status bar tells you when it did.
 - Only open projects you trust: they name audio files to read from your disk.
+
+## Progress and Cancel
+
+Loading, analysis, export and playback preparation show a progress bar at the bottom.
+**Cancel** stops the job and leaves your project as it was. A new recording's analysis
+has no Cancel button, so the take cannot be lost that way.
+
+## Autosave and recovery
+
+While there are unsaved changes, MeloTune keeps a recovery copy: every 30 seconds and
+right after each recording. Saving, discarding or a normal exit removes it. After a
+crash, start MeloTune without a file name and choose **Restore**, **Later** or
+**Discard**; then save to keep the work. The copy includes unsaved recordings and is
+stored in your own user folder. It is a safety net, not a substitute for saving.
 
 ## Shortcuts
 

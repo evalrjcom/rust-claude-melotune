@@ -1,15 +1,18 @@
-# MeloTune Developer Guide v1.0.1
+# MeloTune Developer Guide v1.1.0
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `src/melotune_v1.0.1.rs` | Binary entry point and CLI |
+| `src/melotune_v1.1.0.rs` | Binary entry point and CLI |
 | `src/lib.rs` | Headless core |
 | `src/analysis.rs` | YIN, segmentation, onsets, multi-pitch separation, tempo, chords |
 | `src/render.rs` | PSOLA / WSOLA resynthesis, Sound Editor filter, mix |
 | `src/dsp.rs` | FFT, STFT, WSOLA, resampler |
 | `src/model.rs` | Project, notes, undo |
+| `src/progress.rs` | Progress, cancel and the thread-splitting `parallel_map` |
+| `src/ring.rs` | Lock-free queue between the input callback and the recorder |
+| `src/recovery.rs`, `src/ui/autosave.rs` | Recovery folders; when to autosave and restore |
 | `src/music.rs` | Scales, tunings, chords, tempo map |
 | `src/macros.rs`, `midi.rs`, `wav.rs`, `project.rs`, `demo.rs` | As named |
 | `src/ui.rs`, `src/ui/` | FLTK window, editor widget, dialogs, cpal audio |
@@ -25,7 +28,10 @@ Dependencies are only `fltk` and `cpal`.
 - Nothing is written over a track's source file (`project::guard_source`).
 - `State::change` records an undo step only when `Project::same_content` is false.
 - Polyphonic: `residual + sum(voices) == source`.
-- The audio output callback takes no locks and does not allocate.
+- The audio input and output callbacks take no locks and do not allocate.
+- Thread count never changes results: `parallel_map` returns items in order.
+- A cancelled job returns `None` or `model::CANCELLED` and leaves the project alone.
+- Autosave writes a clone of the project and only inside its own private folder.
 - File writes go through `project::atomic_write`.
 - Untrusted input (WAV, `.mtp`) is size-limited, range-checked and finite-checked.
 
@@ -33,8 +39,28 @@ Dependencies are only `fltk` and `cpal`.
 
 The UI thread owns all state. Loading, analysis, export and playback rendering run on a
 worker that receives a cheap `Project` clone (audio is `Arc`) and posts a `Job` back.
-Editing is disabled while a worker runs. Never hold a `RefCell` borrow across a
+Editing is disabled while a worker runs; each job gets a fresh `Monitor`.
+Recording adds a collector thread, and autosave writes on a short-lived thread. Never hold a `RefCell` borrow across a
 dialog: dialogs run a nested event loop that redraws.
+
+## Recovery folders
+
+`$XDG_STATE_HOME/melotune/recovery` (default `~/.local/state`), `%LOCALAPPDATA%\MeloTune`
+on Windows, `~/Library/Application Support/MeloTune` on macOS. One folder per running
+program, held by a file lock; an unlocked folder with `recovery.mtp` is offered at start.
+
+## Real recordings
+
+```sh
+sh tools/fetch_recordings.sh /tmp/recordings    # needs curl and ffmpeg
+MELOTUNE_RECORDINGS=/tmp/recordings cargo test --release --test recordings -- --ignored --nocapture
+```
+
+The audio keeps its own licences (some non-commercial) and is not committed. The run
+asserts bit-exact unedited output, inaudible tiny edits and finite samples. It also
+prints how many notes read back 2 semitones higher after a +2 shift (v1.1.0: from
+6/9 on trumpet and 68/128 on a waltz up to 19/21 on speech). That number is a report,
+not a pass mark: it mixes detector and resynthesis errors and has no ground truth.
 
 ## Releasing
 
@@ -52,8 +78,8 @@ and the `rate` line check.
 
 Open items:
 
-- The recording callback takes a mutex and its buffer can reallocate, so a very
-  slow machine could drop samples. A lock-free ring buffer would fix it.
+- The GUI, recording and autosave timing have no automated test.
+- Exporting a single track and some per-note work cannot be cancelled mid-way.
 - Tempo, key and chord detection and project save run on the UI thread.
 - Undo snapshots copy all note lists (100 steps).
 - Polyphonic detection is capped at 4000 notes per track.

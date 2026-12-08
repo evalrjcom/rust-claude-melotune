@@ -4,6 +4,7 @@
 use crate::dsp::{self, Fft};
 use crate::model::{Algorithm, Note, Project};
 use crate::music::{self, Chord};
+use crate::progress::{parallel_map, Monitor};
 use crate::wav::Audio;
 
 /// One separated polyphonic voice: its own audio and pitch track.
@@ -128,7 +129,8 @@ pub fn hop_size(rate: u32) -> usize {
 }
 
 /// Per-hop pitch, level and sibilance.
-fn frames(x: &[f32], rate: u32) -> (Vec<f32>, Vec<f32>, Vec<bool>) {
+// v1.1.0: frames are independent, so they are analysed on every core.
+fn frames(x: &[f32], rate: u32, monitor: &Monitor, block: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<bool>)> {
     let hop = hop_size(rate);
     let yin = Yin::new(rate);
     let count = x.len().div_ceil(hop);
@@ -141,11 +143,9 @@ fn frames(x: &[f32], rate: u32) -> (Vec<f32>, Vec<f32>, Vec<bool>) {
         })
         .collect();
     let gate = (rms.iter().copied().fold(0.0, f32::max) * 0.012).max(2e-4);
-    let mut f0 = vec![0.0; count];
-    let mut sib = vec![false; count];
-    for i in 0..count {
+    let analysed = parallel_map(count, block, monitor, |i| {
         if rms[i] < gate {
-            continue;
+            return (0.0, false);
         }
         let center = i * hop;
         let (hz, aper) = yin.detect(x, center);
@@ -157,11 +157,10 @@ fn frames(x: &[f32], rate: u32) -> (Vec<f32>, Vec<f32>, Vec<bool>) {
             hf += (x[j] - x[j - 1]).powi(2);
             e += x[j] * x[j];
         }
-        sib[i] = hf / e > 0.7 && (hz == 0.0 || aper > 0.2);
-        if !sib[i] {
-            f0[i] = hz;
-        }
-    }
+        let sibilant = hf / e > 0.7 && (hz == 0.0 || aper > 0.2);
+        (if sibilant { 0.0 } else { hz }, sibilant)
+    })?;
+    let (mut f0, sib): (Vec<f32>, Vec<bool>) = analysed.into_iter().unzip();
     // Five-point median removes isolated octave errors.
     let raw = f0.clone();
     for i in 2..count.saturating_sub(2) {
@@ -170,7 +169,7 @@ fn frames(x: &[f32], rate: u32) -> (Vec<f32>, Vec<f32>, Vec<bool>) {
             f0[i] = dsp::median(&voiced);
         }
     }
-    (f0, rms, sib)
+    Some((f0, rms, sib))
 }
 
 /// "Musically weighted" pitch centre: level-weighted median, edges ignored.
@@ -293,27 +292,38 @@ fn segment_melodic(a: &Analysis, len: usize, rate: u32, a4: f32) -> Vec<Note> {
 }
 
 /// Spectral-flux onset envelope with the given hop.
-fn onset_envelope(x: &[f32], hop: usize) -> Vec<f32> {
+// v1.1.0: computed in blocks across cores; each block recomputes the one
+// spectrum before it, so the result matches a single pass exactly.
+fn onset_envelope(x: &[f32], hop: usize, monitor: &Monitor) -> Option<Vec<f32>> {
+    const BLOCK: usize = 256;
     let fft = Fft::new(1024);
     let window = dsp::hann(1024);
-    let mut prev = vec![0.0f32; 513];
-    (0..x.len().div_ceil(hop))
-        .map(|i| {
-            let mag = dsp::magnitude(&fft, x, i * hop, &window);
-            let flux = mag
-                .iter()
-                .zip(&prev)
-                .map(|(m, p)| ((1.0 + 10.0 * m).ln() - (1.0 + 10.0 * p).ln()).max(0.0))
-                .sum();
-            prev = mag;
-            flux
-        })
-        .collect()
+    let count = x.len().div_ceil(hop);
+    monitor.stage("Finding onsets", count.div_ceil(BLOCK));
+    let blocks = parallel_map(count.div_ceil(BLOCK), 1, monitor, |b| {
+        let from = b * BLOCK;
+        let mut prev = match from.checked_sub(1) {
+            Some(i) => dsp::magnitude(&fft, x, i * hop, &window),
+            None => vec![0.0f32; 513],
+        };
+        (from..(from + BLOCK).min(count))
+            .map(|i| {
+                let mag = dsp::magnitude(&fft, x, i * hop, &window);
+                let flux: f32 = mag
+                    .iter()
+                    .zip(&prev)
+                    .map(|(m, p)| ((1.0 + 10.0 * m).ln() - (1.0 + 10.0 * p).ln()).max(0.0))
+                    .sum();
+                prev = mag;
+                flux
+            })
+            .collect::<Vec<f32>>()
+    })?;
+    Some(blocks.concat())
 }
 
-fn segment_onsets(a: &Analysis, x: &[f32], rate: u32, a4: f32, pitched: bool) -> Vec<Note> {
+fn segment_onsets(a: &Analysis, env: &[f32], len: usize, rate: u32, a4: f32, pitched: bool) -> Vec<Note> {
     let hop = a.hop;
-    let env = onset_envelope(x, hop);
     let peak = env.iter().copied().fold(0.0, f32::max);
     if peak <= 0.0 {
         return Vec::new();
@@ -340,7 +350,7 @@ fn segment_onsets(a: &Analysis, x: &[f32], rate: u32, a4: f32, pitched: bool) ->
         while e < next && a.rms[e] > gate {
             e += 1;
         }
-        let (ss, se) = ((s * hop).min(x.len()), (e * hop).min(x.len()));
+        let (ss, se) = ((s * hop).min(len), (e * hop).min(len));
         if se <= ss {
             continue;
         }
@@ -420,7 +430,12 @@ fn multi_pitch(mag: &mut [f32], bin_hz: f32, a4: f32, floor: f32) -> Vec<(i32, f
 
 /// Direct note access: detect simultaneous notes, then split the signal into
 /// one component per note with harmonic masks.
-fn analyze_polyphonic(x: &[f32], rate: u32, a4: f32) -> (Vec<Note>, Vec<Voice>, Vec<f32>) {
+fn analyze_polyphonic(
+    x: &[f32],
+    rate: u32,
+    a4: f32,
+    monitor: &Monitor,
+) -> Option<(Vec<Note>, Vec<Voice>, Vec<f32>)> {
     const N: usize = 8192;
     const HOP: usize = 1024;
     let fft = Fft::new(N);
@@ -429,13 +444,16 @@ fn analyze_polyphonic(x: &[f32], rate: u32, a4: f32) -> (Vec<Note>, Vec<Voice>, 
     let count = x.len().div_ceil(HOP);
     let level = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let floor = (level * N as f32 * 0.25 * 0.02).max(0.05);
-    let mut active = vec![[0.0f32; (POLY_HIGH - POLY_LOW + 1) as usize]; count];
-    for (i, row) in active.iter_mut().enumerate() {
+    // v1.1.0: both the spectra and the per-note separation run on every core.
+    monitor.stage("Finding chords", count);
+    let active = parallel_map(count, 16, monitor, |i| {
+        let mut row = [0.0f32; (POLY_HIGH - POLY_LOW + 1) as usize];
         let mut mag = dsp::magnitude(&fft, x, i * HOP, &window);
         for (m, sal) in multi_pitch(&mut mag, bin_hz, a4, floor) {
             row[(m - POLY_LOW) as usize] = sal;
         }
-    }
+        row
+    })?;
     // Track each semitone through time.
     let mut spans: Vec<(i32, usize, usize)> = Vec::new();
     for m in POLY_LOW..=POLY_HIGH {
@@ -462,12 +480,11 @@ fn analyze_polyphonic(x: &[f32], rate: u32, a4: f32) -> (Vec<Note>, Vec<Voice>, 
     spans.truncate(4000);
     let samples: Vec<(usize, usize)> =
         spans.iter().map(|s| ((s.1 * HOP).min(x.len()), (s.2 * HOP).min(x.len()))).collect();
-    let mut residual = x.to_vec();
-    let (mut notes, mut voices) = (Vec::new(), Vec::new());
-    for (i, &(m, _, _)) in spans.iter().enumerate() {
+    let separate = |i: usize| {
+        let m = spans[i].0;
         let (start, end) = samples[i];
         if end <= start {
-            continue;
+            return None;
         }
         let f0 = music::midi_to_hz(m as f32, a4);
         let others: Vec<(f32, usize, usize)> = spans
@@ -510,9 +527,9 @@ fn analyze_polyphonic(x: &[f32], rate: u32, a4: f32) -> (Vec<Note>, Vec<Voice>, 
             let inside = ((at + ramp).saturating_sub(start) as f32 / ramp as f32).min(1.0);
             let before_end = ((end + ramp).saturating_sub(at) as f32 / ramp as f32).min(1.0);
             *v *= inside.max(0.0) * before_end.max(0.0);
-            residual[at] -= *v;
         }
-        let (vf0, vrms, _) = frames(&audio, rate);
+        // Already on a worker thread: one block keeps this single-threaded.
+        let (vf0, vrms, _) = frames(&audio, rate, &Monitor::default(), usize::MAX)?;
         // A voice's own pitch track is only trusted near the detected note.
         let vf0: Vec<f32> = vf0
             .iter()
@@ -520,37 +537,63 @@ fn analyze_polyphonic(x: &[f32], rate: u32, a4: f32) -> (Vec<Note>, Vec<Voice>, 
             .collect();
         let pitch = pitch_center(&vf0, &vrms, a4).unwrap_or(m as f32);
         let rms = (audio.iter().map(|v| v * v).sum::<f32>() / audio.len() as f32).sqrt();
-        let mut note = Note::detected(0, start, end, rate, pitch, rms);
+        let note = Note::detected(0, start, end, rate, pitch, rms);
+        Some((note, Voice { offset, audio, f0: vf0 }))
+    };
+    monitor.stage("Separating notes", spans.len());
+    let parts = parallel_map(spans.len(), 1, monitor, separate)?;
+    // Subtracted in a fixed order, so the residual does not depend on timing.
+    let mut residual = x.to_vec();
+    let (mut notes, mut voices) = (Vec::new(), Vec::new());
+    for (mut note, voice) in parts.into_iter().flatten() {
+        for (r, v) in residual[voice.offset..].iter_mut().zip(&voice.audio) {
+            *r -= v;
+        }
         note.voice = Some(voices.len());
         notes.push(note);
-        voices.push(Voice { offset, audio, f0: vf0 });
+        voices.push(voice);
     }
-    (notes, voices, residual)
+    Some((notes, voices, residual))
 }
 
 pub fn analyze(audio: &Audio, algorithm: Algorithm, a4: f32) -> (Analysis, Vec<Note>) {
+    // An unwatched monitor is never cancelled.
+    analyze_with(audio, algorithm, a4, &Monitor::default()).unwrap_or_default()
+}
+
+/// `analyze` that reports progress and returns `None` when cancelled.
+pub fn analyze_with(
+    audio: &Audio,
+    algorithm: Algorithm,
+    a4: f32,
+    monitor: &Monitor,
+) -> Option<(Analysis, Vec<Note>)> {
     let rate = audio.sample_rate;
     let x = &audio.samples;
-    let (f0, rms, sibilant) = frames(x, rate);
+    monitor.stage("Detecting pitch", x.len().div_ceil(hop_size(rate)));
+    let (f0, rms, sibilant) = frames(x, rate, monitor, 64)?;
     let mut a = Analysis { hop: hop_size(rate), a4, f0, rms, sibilant, ..Analysis::default() };
     let notes = match algorithm {
         Algorithm::Melodic => segment_melodic(&a, x.len(), rate, a4),
-        Algorithm::Percussive | Algorithm::Universal => segment_onsets(&a, x, rate, a4, false),
-        Algorithm::PercussivePitched => segment_onsets(&a, x, rate, a4, true),
+        Algorithm::Percussive | Algorithm::Universal | Algorithm::PercussivePitched => {
+            let env = onset_envelope(x, a.hop, monitor)?;
+            let pitched = algorithm == Algorithm::PercussivePitched;
+            segment_onsets(&a, &env, x.len(), rate, a4, pitched)
+        }
         Algorithm::Polyphonic => {
-            let (notes, voices, residual) = analyze_polyphonic(x, rate, a4);
+            let (notes, voices, residual) = analyze_polyphonic(x, rate, a4, monitor)?;
             a.voices = voices;
             a.residual = residual;
             notes
         }
     };
-    (a, notes)
+    Some((a, notes))
 }
 
 /// Tempo in BPM from the autocorrelation of the onset envelope.
 pub fn detect_tempo(audio: &Audio) -> Option<f64> {
     const HOP: usize = 512;
-    let env = onset_envelope(&audio.samples, HOP);
+    let env = onset_envelope(&audio.samples, HOP, &Monitor::default())?;
     let fps = f64::from(audio.sample_rate) / HOP as f64;
     if (env.len() as f64) < fps * 3.0 {
         return None;

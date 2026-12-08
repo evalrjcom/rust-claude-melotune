@@ -2,6 +2,8 @@
 
 use melotune::macros::Snap;
 use melotune::model::{History, Note, Project};
+use melotune::render::CurveCache;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -132,6 +134,8 @@ pub struct State {
     pub drag: Drag,
     /// Note separated by the last Split-tool click (see `editor::push`).
     pub split_click: Option<u64>,
+    /// Filled while drawing, which only has shared access to the state.
+    pub curves: RefCell<CurveCache>,
     pub path: Option<PathBuf>,
     pub dirty: bool,
 }
@@ -157,6 +161,7 @@ impl State {
             click: false,
             drag: Drag::None,
             split_click: None,
+            curves: RefCell::default(),
             path: None,
             dirty: false,
         }

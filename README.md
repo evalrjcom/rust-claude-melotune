@@ -1,4 +1,4 @@
-# MeloTune v1.0.1
+# MeloTune v1.1.0
 
 A note-based pitch and time editor written in Rust with an FLTK interface,
 modelled on the published feature set of Melodyne 5 studio.
@@ -9,7 +9,7 @@ or endorsed by Celemony. Melodyne is a trademark of Celemony Software GmbH.
 ## Build and run
 
 ```sh
-# Debian/Ubuntu build packages
+# Needs Rust 1.89 or newer. Debian/Ubuntu build packages:
 sudo apt install build-essential cmake libasound2-dev libx11-dev libxext-dev libxft-dev \
   libxinerama-dev libxcursor-dev libxfixes-dev libxrender-dev libfontconfig1-dev \
   libpango1.0-dev libgl1-mesa-dev libglu1-mesa-dev
@@ -25,7 +25,7 @@ Pushing a `v*` tag makes GitHub Actions publish Linux, MSVC and MinGW binaries.
 
 ## Feature status
 
-| Melodyne studio feature | MeloTune v1.0.1 |
+| Melodyne studio feature | MeloTune v1.1.0 |
 | --- | --- |
 | Melodic algorithm, sibilant detection | Yes |
 | Percussive, Percussive Pitched, Universal | Yes (onset based) |
@@ -51,10 +51,12 @@ Pushing a `v*` tag makes GitHub Actions publish Linux, MSVC and MinGW binaries.
 - WAV only, up to 30 minutes and 512 MiB per file.
 - Edits are heard the next time playback starts, not while it runs.
 - Polyphonic results are well below commercial quality; octave doublings can merge.
-- Tested with synthetic audio. Judge sound quality on your own recordings.
+- Checked on synthetic audio and six openly licensed recordings (speech, trumpet,
+  music, drums; no sung vocals). Judge sound quality on your own material.
+- Pitch detection can drop an octave on some notes and find false low notes in speech.
 
 ## Documentation
 
-- [User guide](docs/MeloTune_User_Guide_v1.0.1.md)
-- [Developer guide](docs/MeloTune_Developer_Guide_v1.0.1.md)
+- [User guide](docs/MeloTune_User_Guide_v1.1.0.md)
+- [Developer guide](docs/MeloTune_Developer_Guide_v1.1.0.md)
 - [Changelog](CHANGELOG.md)

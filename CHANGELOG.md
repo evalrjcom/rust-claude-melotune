@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.0 - 2026-12-08
+
+New code is marked `// v1.1.0:` or described in each new module's header.
+
+- Analysis and sample-rate conversion use all CPU cores. Results are identical to
+  1.0.1; on a 2-core machine analysis of a 61 s file took about half the time.
+- Long jobs show a progress bar and a Cancel button. A cancelled job changes
+  nothing. Analysing a new recording cannot be cancelled.
+- Autosave every 30 s and after each recording, with restore after a crash.
+- Recording uses a lock-free buffer and reports any audio it had to drop.
+- Pitch curves are cached instead of recalculated on every redraw (a small gain).
+- Optional test run on openly licensed real recordings (`tools/fetch_recordings.sh`).
+
 ## 1.0.1 - 2026-12-08
 
 Audit release. Changed code is marked `// v1.0.1:` in the source.

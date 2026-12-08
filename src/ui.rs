@@ -1,22 +1,24 @@
 //! Main window, menus, transport and background jobs.
 
 mod audio;
+mod autosave;
 mod dialogs;
 mod editor;
 mod state;
 
 use dialogs::{form, Field};
 use fltk::enums::{Align, CallbackTrigger, Color, FrameType, Shortcut};
-use fltk::{app, button, dialog, frame, group, menu, prelude::*, valuator, widget::Widget, window};
+use fltk::{app, button, dialog, frame, group, menu, misc, prelude::*, valuator, widget::Widget, window};
 use melotune::macros::{self, Snap};
 use melotune::model::{Algorithm, History, Project, HARMONICS, MAX_TRACKS};
 use melotune::music::{self, Chord, ChordQuality, ScaleKind, TempoPoint, Tuning, NOTE_NAMES};
-use melotune::{analysis, demo, midi, project, render, wav, APP_NAME, VERSION};
+use melotune::progress::Monitor;
+use melotune::{analysis, demo, midi, project, recovery, render, wav, APP_NAME, VERSION};
 use state::{State, Tool};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Msg {
@@ -60,6 +62,8 @@ pub enum Msg {
     SnapChanged,
     Scrolled,
     Inspect(usize),
+    Cancel,
+    Recover,
     Tick,
 }
 
@@ -69,6 +73,8 @@ enum Job {
     Loaded { project: Box<Project>, path: Option<PathBuf>, errors: Vec<String>, replace: bool, dirty: bool },
     Rendered { data: Vec<f32>, rate: u32, from: f64, range: (f64, f64), looping: bool },
     Exported(String),
+    Restored { project: Box<Project>, orphan: Box<recovery::Orphan> },
+    Cancelled,
     Failed(String),
 }
 
@@ -107,6 +113,11 @@ struct App {
     player: Option<audio::Player>,
     recorder: Option<audio::Recorder>,
     busy: bool,
+    /// Watches the running worker, for the progress bar and Cancel.
+    monitor: Arc<Monitor>,
+    progress: misc::Progress,
+    cancel: button::Button,
+    autosave: autosave::Keeper,
 }
 
 fn alert(text: &str) {
@@ -150,7 +161,7 @@ fn with_extension(p: PathBuf, ext: &str) -> Option<PathBuf> {
 }
 
 /// Reads and analyses files off the UI thread.
-fn load_files(mut base: Project, mut files: Vec<PathBuf>, algorithm: Algorithm) -> Job {
+fn load_files(mut base: Project, mut files: Vec<PathBuf>, algorithm: Algorithm, monitor: &Monitor) -> Job {
     let is_project = |f: &PathBuf| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("mtp"));
     // v1.0.1: open the project first, so audio listed before it is not lost.
     files.sort_by_key(|f| !is_project(f));
@@ -158,10 +169,14 @@ fn load_files(mut base: Project, mut files: Vec<PathBuf>, algorithm: Algorithm) 
     let mut opened = None;
     let mut added = false;
     for f in files {
+        // v1.1.0: cancelling drops the whole batch; nothing is half-imported.
+        if monitor.cancelled() {
+            return Job::Cancelled;
+        }
         if is_project(&f) {
             let loaded = match opened {
                 Some(_) => Err("only one project can be opened at a time".to_string()),
-                None => project::load(&f).map_err(|e| e.to_string()),
+                None => project::load_with(&f, monitor).map_err(|e| e.to_string()),
             };
             match loaded {
                 Ok(p) => {
@@ -175,11 +190,14 @@ fn load_files(mut base: Project, mut files: Vec<PathBuf>, algorithm: Algorithm) 
         let name = f.file_stem().map_or_else(|| "audio".into(), |s| s.to_string_lossy().into_owned());
         let result = wav::read(&f)
             .map_err(|e| e.to_string())
-            .and_then(|a| base.add_track(&name, Some(f.clone()), a, algorithm));
+            .and_then(|a| base.add_track_with(&name, Some(f.clone()), a, algorithm, monitor));
         match result {
             Ok(_) => added = true,
             Err(e) => errors.push(format!("{}: {e}", f.display())),
         }
+    }
+    if monitor.cancelled() {
+        return Job::Cancelled;
     }
     let replace = opened.is_some();
     // v1.0.1: tracks added on top of an opened project count as unsaved.
@@ -193,12 +211,24 @@ impl App {
     }
 
     /// Runs `work` on a thread; editing is blocked until it reports back.
-    fn spawn(&mut self, label: &str, work: impl FnOnce() -> Job + Send + 'static) {
+    fn spawn(&mut self, label: &str, work: impl FnOnce(&Monitor) -> Job + Send + 'static) {
+        self.start_job(label, true, work);
+    }
+
+    fn start_job(
+        &mut self,
+        label: &str,
+        cancellable: bool,
+        work: impl FnOnce(&Monitor) -> Job + Send + 'static,
+    ) {
+        // A fresh monitor: cancelling one job cannot affect the next.
+        self.monitor = Arc::new(Monitor::default());
+        let monitor = self.monitor.clone();
         self.busy = true;
         self.status(label);
         let tx = self.jobs_tx.clone();
         let spawned = std::thread::Builder::new().name("melotune-worker".into()).spawn(move || {
-            let job = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+            let job = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&monitor)))
                 .unwrap_or_else(|_| Job::Failed("internal error while processing audio".into()));
             let _ = tx.send(job);
             app::awake();
@@ -208,6 +238,15 @@ impl App {
             alert(&format!("Could not start worker: {e}"));
         }
         self.set_enabled(!self.busy);
+        if self.busy {
+            self.progress.set_value(0.0);
+            self.progress.set_label("");
+            self.progress.show();
+            if cancellable {
+                self.cancel.activate();
+                self.cancel.show();
+            }
+        }
     }
 
     fn set_enabled(&mut self, on: bool) {
@@ -312,13 +351,15 @@ impl App {
         if range.1 <= range.0 {
             return;
         }
-        self.spawn("Rendering...", move || {
-            let mut data = render::mix(&p);
+        self.spawn("Rendering...", move |m| {
+            let Some(mut data) = render::mix_with(&p, m) else { return Job::Cancelled };
             data.resize((p.duration() * f64::from(p.sample_rate)).ceil() as usize, 0.0);
             if click {
                 render::click(&p, &mut data);
             }
-            let data = melotune::dsp::resample(&data, p.sample_rate, rate);
+            let Some(data) = melotune::dsp::resample_with(&data, p.sample_rate, rate, m) else {
+                return Job::Cancelled;
+            };
             Job::Rendered { data, rate, from, range, looping }
         });
     }
@@ -326,16 +367,21 @@ impl App {
     fn record(&mut self) {
         if let Some(r) = self.recorder.take() {
             let rate = r.rate;
-            let samples = r.finish();
+            let (samples, lost) = r.finish();
+            if lost > 0 {
+                let seconds = lost as f64 / f64::from(rate.max(1));
+                alert(&format!("The computer could not keep up: {seconds:.2} s of this take is missing."));
+            }
             if samples.is_empty() {
                 alert("Nothing was recorded.");
                 return;
             }
             let mut p = self.state.borrow().project.clone();
-            self.spawn("Analysing recording...", move || {
+            // v1.1.0: no Cancel here, it would throw the take away.
+            self.start_job("Analysing recording...", false, move |m| {
                 let name = format!("Recording {}", p.tracks.len() + 1);
-                match p.add_track(&name, None, wav::Audio { sample_rate: rate, samples }, Algorithm::Melodic)
-                {
+                let take = wav::Audio { sample_rate: rate, samples };
+                match p.add_track_with(&name, None, take, Algorithm::Melodic, m) {
                     Ok(_) => Job::Loaded {
                         project: Box::new(p),
                         path: None,
@@ -367,12 +413,16 @@ impl App {
         while let Ok(job) = self.jobs_rx.try_recv() {
             self.busy = false;
             self.set_enabled(true);
+            self.progress.hide();
+            self.cancel.hide();
             match job {
                 Job::Loaded { project, path, errors, replace, dirty } => {
                     let first = {
                         let mut s = self.state.borrow_mut();
                         let first = replace || s.project.tracks.is_empty();
                         if replace {
+                            // The previous work was discarded on purpose.
+                            self.autosave.clear();
                             s.history.clear();
                             s.project = *project;
                             s.path = path;
@@ -392,6 +442,8 @@ impl App {
                     if first {
                         self.fit();
                     }
+                    // v1.1.0: protect a new recording right away.
+                    self.autosave.soon();
                     self.status("Ready");
                     if !errors.is_empty() {
                         alert(&errors.join("\n"));
@@ -404,6 +456,8 @@ impl App {
                     self.status("Ready");
                 }
                 Job::Exported(message) => self.status(&message),
+                Job::Cancelled => self.status("Cancelled"),
+                Job::Restored { project, orphan } => self.restore(*project, *orphan),
                 Job::Rendered { data, rate, from, range, looping } => {
                     let at = |t: f64| (t * f64::from(rate)) as usize;
                     match audio::Player::start(data, at(from), (at(range.0), at(range.1)), looping) {
@@ -456,6 +510,7 @@ impl App {
                     s.path = Some(path);
                     s.dirty = false;
                 }
+                self.autosave.clear();
                 self.status("Saved");
             }
             Err(e) => alert(&format!("Save failed: {e}")),
@@ -485,7 +540,7 @@ impl App {
         }
         let Some(alg) = self.pick_algorithm() else { return };
         let base = self.state.borrow().project.clone();
-        self.spawn("Analysing...", move || load_files(base, files, alg));
+        self.spawn("Analysing...", move |m| load_files(base, files, alg, m));
     }
 
     fn export_wav(&mut self) {
@@ -526,11 +581,15 @@ impl App {
             return;
         }
         // v1.0.1: rendering runs on a worker; long exports froze the window.
-        self.spawn("Exporting...", move || {
+        self.spawn("Exporting...", move |m| {
             let samples = match active.and_then(|i| p.tracks.get(i)) {
-                Some(t) => render::render_track(t, p.sample_rate, p.a4),
-                None => render::mix(&p),
+                Some(t) => {
+                    m.stage("Rendering", 0);
+                    Some(render::render_track(t, p.sample_rate, p.a4))
+                }
+                None => render::mix_with(&p, m),
             };
+            let Some(samples) = samples.filter(|_| !m.cancelled()) else { return Job::Cancelled };
             if samples.is_empty() {
                 return Job::Failed("Nothing to export: every track is muted or empty.".into());
             }
@@ -893,9 +952,12 @@ impl App {
                     return;
                 }
                 let mut p = self.state.borrow().project.clone();
-                self.spawn("Analysing...", move || {
-                    p.set_algorithm(index, alg);
-                    Job::Reanalysed(Box::new(p))
+                self.spawn("Analysing...", move |m| {
+                    if p.set_algorithm_with(index, alg, m) {
+                        Job::Reanalysed(Box::new(p))
+                    } else {
+                        Job::Cancelled
+                    }
                 });
             }
             "Remove track" if confirm("Remove this track?") => {
@@ -909,7 +971,9 @@ impl App {
 
     fn handle(&mut self, msg: Msg) {
         // While a worker runs only passive messages are honoured.
-        if self.busy && !matches!(msg, Msg::Tick | Msg::Quit | Msg::Refresh | Msg::Help | Msg::About) {
+        if self.busy
+            && !matches!(msg, Msg::Tick | Msg::Quit | Msg::Cancel | Msg::Refresh | Msg::Help | Msg::About)
+        {
             return;
         }
         match msg {
@@ -918,6 +982,8 @@ impl App {
                 if !self.busy && self.recorder.as_ref().is_some_and(audio::Recorder::is_full) {
                     self.record();
                 }
+                self.show_progress();
+                self.autosave_tick();
                 if let Some(p) = &self.player {
                     let t = p.seconds();
                     let done = p.finished();
@@ -937,9 +1003,17 @@ impl App {
                 return;
             }
             Msg::Refresh => {}
+            Msg::Cancel => {
+                self.monitor.cancel();
+                self.cancel.deactivate();
+                self.status("Cancelling...");
+                return;
+            }
+            Msg::Recover => self.offer_recovery(),
             Msg::New => {
                 if self.may_discard() {
                     self.stop();
+                    self.autosave.clear();
                     let mut s = self.state.borrow_mut();
                     s.project = Project::default();
                     s.history = History::default();
@@ -959,7 +1033,9 @@ impl App {
                         "",
                     ) {
                         self.stop();
-                        self.spawn("Opening...", move || load_files(Project::default(), vec![f], Algorithm::Melodic));
+                        self.spawn("Opening...", move |m| {
+                            load_files(Project::default(), vec![f], Algorithm::Melodic, m)
+                        });
                     }
                 }
             }
@@ -973,6 +1049,8 @@ impl App {
                 let interrupt = (self.recorder.is_none() || confirm("Discard the recording in progress?"))
                     && (!self.busy || confirm("Work is still in progress. Quit anyway?"));
                 if interrupt && self.may_discard() {
+                    self.monitor.cancel();
+                    self.autosave.clear();
                     self.stop();
                     app::quit();
                     return;
@@ -1080,7 +1158,7 @@ impl App {
             Msg::LoadDemo => {
                 if self.may_discard() {
                     self.stop();
-                    self.spawn("Building demo session...", || Job::Loaded {
+                    self.spawn("Building demo session...", |_| Job::Loaded {
                         project: Box::new(demo::project()),
                         path: None,
                         errors: Vec::new(),
@@ -1329,10 +1407,26 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
     scrollbar.set_type(valuator::ScrollbarType::Horizontal);
     scrollbar.emit(send, Msg::Scrolled);
     column.fixed(&scrollbar, 16);
+    // v1.1.0: the status line gains a progress bar and Cancel while a job runs.
+    let mut footer = group::Flex::default().row();
     let mut status = frame::Frame::default().with_label("  Ready");
     status.set_align(Align::Left | Align::Inside);
     status.set_label_size(12);
-    column.fixed(&status, 20);
+    let mut progress = misc::Progress::default();
+    progress.set_minimum(0.0);
+    progress.set_maximum(1.0);
+    progress.set_selection_color(Color::from_rgb(70, 120, 190));
+    progress.set_label_size(11);
+    footer.fixed(&progress, 260);
+    let mut cancel = button::Button::default().with_label("Cancel");
+    cancel.set_label_size(11);
+    cancel.clear_visible_focus();
+    cancel.emit(send, Msg::Cancel);
+    footer.fixed(&cancel, 70);
+    footer.end();
+    progress.hide();
+    cancel.hide();
+    column.fixed(&footer, 20);
     column.end();
     win.resizable(&column);
     win.size_range(1180, 560, 0, 0);
@@ -1388,13 +1482,21 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
         player: None,
         recorder: None,
         busy: false,
+        monitor: Arc::new(Monitor::default()),
+        progress,
+        cancel,
+        autosave: autosave::Keeper::new(),
     };
     main.fit();
     main.refresh();
+    // Asked after start-up, once the window is on screen.
+    if files.is_empty() && !with_demo {
+        main.send.send(Msg::Recover);
+    }
     if with_demo {
         main.send.send(Msg::LoadDemo);
     } else if !files.is_empty() {
-        main.spawn("Loading...", move || load_files(Project::default(), files, Algorithm::Melodic));
+        main.spawn("Loading...", move |m| load_files(Project::default(), files, Algorithm::Melodic, m));
     }
     while application.wait() {
         main.finish_jobs();

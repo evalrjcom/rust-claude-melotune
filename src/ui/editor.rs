@@ -7,7 +7,6 @@ use fltk::{app, draw, prelude::*, widget::Widget};
 use melotune::macros;
 use melotune::model::{Note, Track};
 use melotune::music::{self, NOTE_NAMES};
-use melotune::render;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -88,7 +87,8 @@ fn draw_blob(s: &State, w: &Widget, ti: usize, track: &Track, n: &Note) {
     }
     // Pitch curve.
     if track.algorithm.is_pitched() {
-        let curve = render::target_curve(a, n, s.project.sample_rate, s.project.a4);
+        // v1.1.0: cached, so playback repaints do not recompute every curve.
+        let curve = s.curves.borrow_mut().get(a, n, s.project.sample_rate, s.project.a4);
         draw::set_draw_color(Color::from_rgb(255, 255, 255));
         let step = (curve.len() / width.max(1) as usize).max(1);
         let mut last: Option<(i32, i32)> = None;

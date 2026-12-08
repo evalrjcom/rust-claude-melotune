@@ -3,6 +3,7 @@
 
 use crate::model::{resample_to, Algorithm, Note, Project, MAX_TRACKS};
 use crate::music::{Chord, ChordQuality, ScaleKind, TempoMap, TempoPoint, Tuning};
+use crate::progress::Monitor;
 use crate::wav;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
@@ -170,6 +171,11 @@ fn num<T: std::str::FromStr>(it: &mut SplitAsciiWhitespace, line: usize) -> io::
 }
 
 pub fn load(path: &Path) -> io::Result<Project> {
+    load_with(path, &Monitor::default())
+}
+
+/// `load` that reports progress and can be cancelled (v1.1.0).
+pub fn load_with(path: &Path, monitor: &Monitor) -> io::Result<Project> {
     let mut text = String::new();
     File::open(path)?.take(MAX_PROJECT_BYTES + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_PROJECT_BYTES {
@@ -260,9 +266,9 @@ pub fn load(path: &Path) -> io::Result<Project> {
                 let full = if file.is_absolute() { file } else { dir.join(file) };
                 let mut audio = wav::read(&full)?;
                 // Note positions are in project-rate samples, whichever track is first.
-                resample_to(&mut audio, p.sample_rate).map_err(|e| bad(ln, &e))?;
+                resample_to(&mut audio, p.sample_rate, monitor).map_err(|e| bad(ln, &e))?;
                 let project_a4 = std::mem::replace(&mut p.a4, analysis_a4);
-                let added = p.add_track(&name, Some(full), audio, alg);
+                let added = p.add_track_with(&name, Some(full), audio, alg, monitor);
                 p.a4 = project_a4;
                 let index = added.map_err(|e| bad(ln, &e))?;
                 let voices = p.tracks[index].analysis.voices.len();
