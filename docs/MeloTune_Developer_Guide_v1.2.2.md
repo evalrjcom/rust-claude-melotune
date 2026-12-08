@@ -1,10 +1,10 @@
-# MeloTune Developer Guide v1.2.1
+# MeloTune Developer Guide v1.2.2
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `src/melotune_v1.2.1.rs` | Binary entry point and CLI |
+| `src/melotune_v1.2.2.rs` | Binary entry point and CLI |
 | `src/lib.rs` | Headless core |
 | `src/analysis.rs` | YIN, segmentation, onsets, multi-pitch separation, tempo, chords |
 | `src/render.rs` | PSOLA / WSOLA resynthesis, Sound Editor filter, mix |
@@ -60,6 +60,8 @@ ring. The collector thread builds the mono take; *Automatic* mixes the inputs wi
   falling back to the library default (the system minimum, which left breaks in takes).
 - The saved choice is `recording.cfg` in the data folder (parsed defensively).
 - A Flex gives a re-shown widget no place until `layout()`: use `App::show_footer`.
+- Space is play/stop: main-window buttons, menus and the scrollbar must call
+  `clear_visible_focus()`, or a focused one takes the key.
 
 Testing without hardware: PulseAudio null sinks as inputs, plus ALSA `pcm` entries with
 a `hint` section in `~/.asoundrc` to make extra devices appear. The Windows builds run

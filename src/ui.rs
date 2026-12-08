@@ -1357,6 +1357,8 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
     let mut snap = menu::Choice::default();
     snap.add_choice("Off|Chromatic|Scale|Chord Grid");
     snap.set_value(1);
+    // v1.2.2: nothing but a text field may keep the focus, so Space plays.
+    snap.clear_visible_focus();
     snap.emit(send, Msg::SnapChanged);
     toolbar.fixed(&snap, 102);
     let mut grid_label = frame::Frame::default().with_label("Time snap");
@@ -1365,6 +1367,7 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
     let mut grid = menu::Choice::default();
     grid.add_choice("Off|Beat|Half beat|Triplet|Quarter beat|Eighth beat");
     grid.set_value(0);
+    grid.clear_visible_focus();
     grid.emit(send, Msg::SnapChanged);
     toolbar.fixed(&grid, 90);
     frame::Frame::default();
@@ -1421,6 +1424,7 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
     ] {
         let mut b = button::Button::default().with_label(label);
         b.set_label_size(12);
+        b.clear_visible_focus();
         b.emit(send, msg);
         side.fixed(&b, 26);
     }
@@ -1431,6 +1435,7 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
 
     let mut scrollbar = valuator::Scrollbar::default();
     scrollbar.set_type(valuator::ScrollbarType::Horizontal);
+    scrollbar.clear_visible_focus();
     scrollbar.emit(send, Msg::Scrolled);
     column.fixed(&scrollbar, 16);
     // v1.1.0: the status line gains a progress bar and Cancel while a job runs.
