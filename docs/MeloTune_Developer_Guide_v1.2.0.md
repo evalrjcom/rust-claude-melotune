@@ -1,10 +1,10 @@
-# MeloTune Developer Guide v1.1.0
+# MeloTune Developer Guide v1.2.0
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `src/melotune_v1.1.0.rs` | Binary entry point and CLI |
+| `src/melotune_v1.2.0.rs` | Binary entry point and CLI |
 | `src/lib.rs` | Headless core |
 | `src/analysis.rs` | YIN, segmentation, onsets, multi-pitch separation, tempo, chords |
 | `src/render.rs` | PSOLA / WSOLA resynthesis, Sound Editor filter, mix |
@@ -13,6 +13,8 @@
 | `src/progress.rs` | Progress, cancel and the thread-splitting `parallel_map` |
 | `src/ring.rs` | Lock-free queue between the input callback and the recorder |
 | `src/recovery.rs`, `src/ui/autosave.rs` | Recovery folders; when to autosave and restore |
+| `src/input.rs` | Channel picking, meter, take checks, saved input, device names |
+| `src/ui/audio.rs`, `src/ui/input_ui.rs` | cpal streams; Audio input window and meter |
 | `src/music.rs` | Scales, tunings, chords, tempo map |
 | `src/macros.rs`, `midi.rs`, `wav.rs`, `project.rs`, `demo.rs` | As named |
 | `src/ui.rs`, `src/ui/` | FLTK window, editor widget, dialogs, cpal audio |
@@ -42,6 +44,23 @@ worker that receives a cheap `Project` clone (audio is `Arc`) and posts a `Job` 
 Editing is disabled while a worker runs; each job gets a fresh `Monitor`.
 Recording adds a collector thread, and autosave writes on a short-lived thread. Never hold a `RefCell` borrow across a
 dialog: dialogs run a nested event loop that redraws.
+
+## Recording
+
+The input callback converts each frame to `f32` and calls `input::feed`, which meters it
+and queues one value (chosen input or pair) or the whole frame (*Automatic*) in the
+ring. The collector thread builds the mono take; *Automatic* mixes the inputs within
+20 dB of the loudest, keeping at most 8 that exceeded -60 dBFS.
+
+- Linux `plughw:` devices claim any format, so the matching `hw:` device is probed for
+  the real input count and rates, then closed before the stream opens.
+- A device is considered gone when frames stop arriving (0.5 s after a reported error,
+  2 s without one, 5 s before the first frame).
+- The saved choice is `recording.cfg` in the data folder (parsed defensively).
+- A Flex gives a re-shown widget no place until `layout()`: use `App::show_footer`.
+
+Testing without hardware: PulseAudio null sinks as inputs, plus ALSA `pcm` entries with
+a `hint` section in `~/.asoundrc` to make extra devices appear.
 
 ## Recovery folders
 

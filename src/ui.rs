@@ -4,6 +4,7 @@ mod audio;
 mod autosave;
 mod dialogs;
 mod editor;
+mod input_ui;
 mod state;
 
 use dialogs::{form, Field};
@@ -52,6 +53,7 @@ pub enum Msg {
     TrackMenu(usize),
     Play,
     Record,
+    AudioInput,
     Seek,
     ToggleLoop,
     ToggleClick,
@@ -112,11 +114,16 @@ struct App {
     tools: Vec<button::RadioButton>,
     player: Option<audio::Player>,
     recorder: Option<audio::Recorder>,
+    /// Saved microphone / interface choice.
+    input: melotune::input::Settings,
+    meter: input_ui::MeterState,
     busy: bool,
     /// Watches the running worker, for the progress bar and Cancel.
     monitor: Arc<Monitor>,
     progress: misc::Progress,
     cancel: button::Button,
+    /// The status row, re-laid out when the bar or Cancel appear.
+    footer: group::Flex,
     autosave: autosave::Keeper,
 }
 
@@ -239,14 +246,34 @@ impl App {
         }
         self.set_enabled(!self.busy);
         if self.busy {
+            self.hide_meter(); // restores the bar's colour
             self.progress.set_value(0.0);
             self.progress.set_label("");
-            self.progress.show();
             if cancellable {
                 self.cancel.activate();
-                self.cancel.show();
             }
+            self.show_footer(true, cancellable);
         }
+    }
+
+    /// v1.2.0: a Flex gives a widget that was hidden no place until it is laid
+    /// out again; without this the bar and Cancel ended up behind the menu.
+    fn show_footer(&mut self, bar: bool, cancel: bool) {
+        if self.progress.visible() == bar && self.cancel.visible() == cancel {
+            return;
+        }
+        if bar {
+            self.progress.show();
+        } else {
+            self.progress.hide();
+        }
+        if cancel {
+            self.cancel.show();
+        } else {
+            self.cancel.hide();
+        }
+        self.footer.layout();
+        self.footer.redraw();
     }
 
     fn set_enabled(&mut self, on: bool) {
@@ -367,14 +394,17 @@ impl App {
     fn record(&mut self) {
         if let Some(r) = self.recorder.take() {
             let rate = r.rate;
-            let (samples, lost) = r.finish();
-            if lost > 0 {
-                let seconds = lost as f64 / f64::from(rate.max(1));
-                alert(&format!("The computer could not keep up: {seconds:.2} s of this take is missing."));
-            }
+            let take = r.finish();
+            self.hide_meter();
+            // v1.2.0: say what is wrong with a take while it can still be redone.
+            let warnings = melotune::input::take_warnings(&take.samples, rate, take.lost, take.clipped);
+            let samples = take.samples;
             if samples.is_empty() {
                 alert("Nothing was recorded.");
                 return;
+            }
+            if !warnings.is_empty() {
+                alert(&warnings.join("\n\n"));
             }
             let mut p = self.state.borrow().project.clone();
             // v1.1.0: no Cancel here, it would throw the take away.
@@ -400,21 +430,14 @@ impl App {
             return;
         }
         self.stop();
-        match audio::Recorder::start() {
-            Ok(r) => {
-                self.recorder = Some(r);
-                self.status("Recording (10 minute limit)... press Record again to finish");
-            }
-            Err(e) => alert(&format!("Cannot record: {e}")),
-        }
+        self.start_recording();
     }
 
     fn finish_jobs(&mut self) {
         while let Ok(job) = self.jobs_rx.try_recv() {
             self.busy = false;
             self.set_enabled(true);
-            self.progress.hide();
-            self.cancel.hide();
+            self.show_footer(false, false);
             match job {
                 Job::Loaded { project, path, errors, replace, dirty } => {
                     let first = {
@@ -979,6 +1002,7 @@ impl App {
         match msg {
             Msg::Tick => {
                 // v1.0.1: finish a take automatically when it reaches the limit.
+                self.watch_recording();
                 if !self.busy && self.recorder.as_ref().is_some_and(audio::Recorder::is_full) {
                     self.record();
                 }
@@ -1134,6 +1158,7 @@ impl App {
             Msg::TrackMenu(i) => self.track_menu(i),
             Msg::Play => self.play(),
             Msg::Record => self.record(),
+            Msg::AudioInput => self.audio_input(),
             Msg::Seek => {
                 if self.player.is_some() {
                     self.stop();
@@ -1227,7 +1252,7 @@ impl App {
     }
 }
 
-const MENU: [(&str, Msg); 32] = [
+const MENU: [(&str, Msg); 33] = [
     ("&File/&New", Msg::New),
     ("&File/&Open project", Msg::Open),
     ("&File/&Save", Msg::Save),
@@ -1254,6 +1279,7 @@ const MENU: [(&str, Msg); 32] = [
     ("&Song/&Sound Editor", Msg::SoundEditor),
     ("&Transport/&Play or stop", Msg::Play),
     ("&Transport/&Record", Msg::Record),
+    ("&Transport/Audio &input...", Msg::AudioInput),
     ("&Transport/&Loop", Msg::ToggleLoop),
     ("&Transport/&Metronome", Msg::ToggleClick),
     ("&View/&Fit", Msg::ZoomFit),
@@ -1481,10 +1507,13 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
         tools,
         player: None,
         recorder: None,
+        input: input_ui::load_settings(),
+        meter: input_ui::MeterState::default(),
         busy: false,
         monitor: Arc::new(Monitor::default()),
         progress,
         cancel,
+        footer,
         autosave: autosave::Keeper::new(),
     };
     main.fit();

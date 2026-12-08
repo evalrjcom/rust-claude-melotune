@@ -17,9 +17,9 @@ const PROJECT: &str = "recovery.mtp";
 const ORIGIN: &str = "origin.txt";
 const LOCK: &str = "lock";
 
-/// Per-user folder for recovery data, or `None` if there is no safe place.
-/// A shared temporary folder is deliberately never used.
-pub fn default_root() -> Option<PathBuf> {
+/// Per-user folder for the program's own files, or `None` if there is no safe
+/// place. A shared temporary folder is deliberately never used.
+pub fn data_dir() -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
     let base = if cfg!(windows) {
         var("LOCALAPPDATA")?.join("MeloTune")
@@ -28,7 +28,11 @@ pub fn default_root() -> Option<PathBuf> {
     } else {
         var("XDG_STATE_HOME").or_else(|| var("HOME").map(|h| h.join(".local/state")))?.join("melotune")
     };
-    Some(base.join("recovery"))
+    Some(base)
+}
+
+pub fn default_root() -> Option<PathBuf> {
+    Some(data_dir()?.join("recovery"))
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {

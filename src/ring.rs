@@ -37,6 +37,20 @@ impl Ring {
         self.written.store(w.wrapping_add(1), Ordering::Release);
     }
 
+    /// Producer side: queues a whole frame or none of it, so that channels
+    /// cannot slip against each other when the queue is full (v1.2.0).
+    pub fn push_frame(&self, frame: &[f32]) {
+        let w = self.written.load(Ordering::Relaxed);
+        if self.slots.len() - w.wrapping_sub(self.read.load(Ordering::Acquire)) < frame.len() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        for (i, s) in frame.iter().enumerate() {
+            self.slots[w.wrapping_add(i) % self.slots.len()].store(s.to_bits(), Ordering::Relaxed);
+        }
+        self.written.store(w.wrapping_add(frame.len()), Ordering::Release);
+    }
+
     /// Consumer side: moves everything queued into `out`.
     pub fn drain_into(&self, out: &mut Vec<f32>) {
         let w = self.written.load(Ordering::Acquire);

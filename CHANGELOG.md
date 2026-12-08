@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.2.0 - 2026-12-08
+
+### Recording
+
+- **Transport > Audio input**: choose the microphone or interface, which input to
+  record and the sample rate, with a live level meter. The choice is remembered.
+- Audio interfaces: inputs are no longer all averaged together, which made a mic
+  on one input much quieter. *Automatic* keeps only inputs that carry signal.
+- Level meter and clip warning while recording; warnings for silent, very quiet,
+  clipped or incomplete takes.
+- Unplugging the device keeps the audio captured so far.
+- A missing saved device is never replaced without asking.
+- The meter says to wait until the input delivers audio, so first words are not lost.
+- All sample formats of the audio library are accepted.
+
+### Fixed
+
+- The progress bar and Cancel button of 1.1.0 were hidden behind the menu bar for
+  jobs started after launch.
+
 ## 1.1.0 - 2026-12-08
 
 - Analysis and sample-rate conversion use all CPU cores. Results are identical to
