@@ -249,8 +249,9 @@ where
     f32: FromSample<T>,
 {
     let channels = usize::from(config.channels).max(1);
-    device
-        .build_input_stream(
+    let build = |config: &StreamConfig| {
+        let (ring, meter, error) = (ring.clone(), meter.clone(), error.clone());
+        device.build_input_stream(
             config,
             move |data: &[T], _| {
                 // v1.1.0: no lock and no allocation on the audio thread.
@@ -271,7 +272,16 @@ where
             },
             None,
         )
-        .map_err(failed)
+    };
+    // v1.2.1: more headroom on Windows; a driver that refuses gets the default.
+    if cfg!(windows) {
+        let mut roomy = config.clone();
+        roomy.buffer_size = cpal::BufferSize::Fixed(input::windows_capture_frames(roomy.sample_rate.0));
+        if let Ok(stream) = build(&roomy) {
+            return Ok(stream);
+        }
+    }
+    build(config).map_err(failed)
 }
 
 impl Recorder {

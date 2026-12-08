@@ -650,3 +650,12 @@ fn linux_devices_get_readable_names() {
     assert_eq!(input::preferred_rate(&[16_000]), Some(16_000));
     assert_eq!(input::preferred_rate(&[]), None);
 }
+
+// ---- v1.2.1 ----
+
+#[test]
+fn windows_capture_buffer_is_200_ms_at_every_rate() {
+    for rate in [8_000, 44_100, 48_000, 96_000, 192_000] {
+        assert_eq!(melotune::input::windows_capture_frames(rate) * 5, rate);
+    }
+}
