@@ -21,7 +21,8 @@ cargo test --release
 
 Windows: `cargo build --release --no-default-features` (needs CMake and MSVC or MinGW).
 For a static MSVC binary add `--features static-crt` and `RUSTFLAGS=-C target-feature=+crt-static`.
-Pushing a `v*` tag makes GitHub Actions publish Linux, MSVC and MinGW binaries.
+When a new version reaches `main`, GitHub Actions tags it and publishes a release with
+Linux, MSVC and MinGW binaries.
 
 ## Feature status
 
