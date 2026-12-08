@@ -1,0 +1,305 @@
+use melotune::analysis::{analyze, detect_chords, detect_tempo};
+use melotune::model::{Algorithm, History, Project};
+use melotune::wav::{self, Audio, Depth};
+use melotune::{demo, macros, midi, music, project, render};
+use std::path::PathBuf;
+
+const SR: u32 = 44_100;
+
+fn temp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("melotune-test-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Two sung notes a gap apart.
+fn two_notes() -> Audio {
+    let mut s = vec![0.0; SR as usize * 2];
+    demo::voice(&mut s, 0.1, 0.7, 57.0, 30.0, 0.4);
+    demo::voice(&mut s, 1.0, 0.7, 62.0, -30.0, 0.4);
+    Audio { sample_rate: SR, samples: s }
+}
+
+fn project_with(audio: Audio, alg: Algorithm) -> Project {
+    let mut p = Project::default();
+    p.add_track("t", None, audio, alg).unwrap();
+    p
+}
+
+/// Pitch of the longest detected note in a rendered buffer.
+fn measured(samples: Vec<f32>, from: f64, to: f64) -> f32 {
+    let s = samples[(from * f64::from(SR)) as usize..(to * f64::from(SR)) as usize].to_vec();
+    let (_, notes) = analyze(&Audio { sample_rate: SR, samples: s }, Algorithm::Melodic, 440.0);
+    notes.iter().max_by_key(|n| n.src_end - n.src_start).expect("a note").pitch_orig
+}
+
+#[test]
+fn detects_notes_and_pitch() {
+    let p = project_with(two_notes(), Algorithm::Melodic);
+    let n = &p.tracks[0].notes;
+    assert_eq!(n.len(), 2, "{n:?}");
+    assert!((n[0].pitch_orig - 57.3).abs() < 0.15, "{}", n[0].pitch_orig);
+    assert!((n[1].pitch_orig - 61.7).abs() < 0.15, "{}", n[1].pitch_orig);
+    assert!((n[0].start - 0.1).abs() < 0.05);
+}
+
+#[test]
+fn legato_step_is_split_and_vibrato_is_not() {
+    let mut s = vec![0.0; SR as usize * 2];
+    demo::voice(&mut s, 0.1, 0.8, 60.0, 0.0, 0.4);
+    demo::voice(&mut s, 0.86, 0.8, 64.0, 0.0, 0.4);
+    let p = project_with(Audio { sample_rate: SR, samples: s }, Algorithm::Melodic);
+    assert_eq!(p.tracks[0].notes.len(), 2, "{:?}", p.tracks[0].notes);
+}
+
+#[test]
+fn unedited_render_is_bit_exact_for_every_algorithm() {
+    let a = two_notes();
+    for alg in Algorithm::ALL {
+        let p = project_with(a.clone(), alg);
+        assert_eq!(render::mix(&p), a.samples, "{alg:?}");
+    }
+}
+
+#[test]
+fn pitch_correction_moves_the_rendered_pitch() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let ids: Vec<u64> = p.tracks[0].notes.iter().map(|n| n.id).collect();
+    macros::correct_pitch(&mut p, &ids, 1.0, 0.0, macros::Snap::Chromatic);
+    assert_eq!(p.tracks[0].notes[0].pitch, 57.0);
+    let out = render::mix(&p);
+    assert!((measured(out.clone(), 0.0, 0.9) - 57.0).abs() < 0.15);
+    assert!((measured(out, 0.9, 1.9) - 62.0).abs() < 0.15);
+}
+
+#[test]
+fn large_shift_and_time_stretch() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let id = p.tracks[0].notes[1].id;
+    p.edit(&[id], |n| {
+        n.pitch = 69.0;
+        n.length *= 1.5;
+    });
+    let out = render::mix(&p);
+    assert!(out.len() >= (2.0 * f64::from(SR)) as usize);
+    assert!((measured(out.clone(), 1.0, 2.0) - 69.0).abs() < 0.25);
+    assert!(out.iter().all(|v| v.is_finite() && v.abs() < 2.0));
+}
+
+#[test]
+fn mute_fade_and_gain() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let id = p.tracks[0].notes[0].id;
+    p.edit(&[id], |n| n.muted = true);
+    let out = render::mix(&p);
+    let peak = |a: usize, b: usize| out[a..b].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak(SR as usize / 4, SR as usize / 2) < 1e-4);
+    assert!(peak(SR as usize * 12 / 10, SR as usize * 14 / 10) > 0.05);
+}
+
+#[test]
+fn split_merge_and_undo() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let mut h = History::default();
+    let id = p.tracks[0].notes[0].id;
+    h.push(p.clone());
+    let right = p.split_note(id, 0.4).expect("split");
+    assert_eq!(p.tracks[0].notes.len(), 3);
+    assert_ne!(right, id);
+    assert!(p.merge_with_next(id));
+    assert_eq!(p.tracks[0].notes.len(), 2);
+    assert!(h.undo(&mut p));
+    assert!(h.redo(&mut p));
+    assert!(p.split_note(id, 50.0).is_none());
+}
+
+#[test]
+fn polyphonic_finds_chord_and_edits_one_note() {
+    let mut s = vec![0.0; SR as usize * 2];
+    for m in [60.0, 64.0, 67.0] {
+        demo::voice(&mut s, 0.2, 1.4, m, 0.0, 0.2);
+    }
+    let mut p = project_with(Audio { sample_rate: SR, samples: s }, Algorithm::Polyphonic);
+    let found: Vec<i32> =
+        p.tracks[0].notes.iter().filter(|n| n.length > 0.5).map(|n| n.pitch_orig.round() as i32).collect();
+    for m in [60, 64, 67] {
+        assert!(found.contains(&m), "missing {m} in {found:?}");
+    }
+    assert_eq!(detect_chords(&p)[0].name(), "C");
+    let id = p.tracks[0].notes.iter().find(|n| n.pitch_orig.round() == 64.0).unwrap().id;
+    p.edit(&[id], |n| n.pitch -= 1.0);
+    assert!(render::mix(&p).iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn quantize_and_level() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let ids: Vec<u64> = p.tracks[0].notes.iter().map(|n| n.id).collect();
+    macros::quantize_time(&mut p, &ids, 2, 1.0, None);
+    for n in &p.tracks[0].notes {
+        let beats = p.tempo.seconds_to_beat(n.start) * 2.0;
+        assert!((beats - beats.round()).abs() < 1e-9);
+    }
+    p.edit(&ids[..1], |n| n.rms *= 0.25);
+    macros::level(&mut p, &ids, 1.0, 1.0);
+    let n = &p.tracks[0].notes;
+    let db = |i: usize| 20.0 * n[i].rms.log10() + n[i].gain_db;
+    assert!((db(0) - db(1)).abs() < 0.5);
+}
+
+#[test]
+fn tempo_is_detected_from_clicks() {
+    let mut s = vec![0.0; SR as usize * 8];
+    for k in 0..16 {
+        for i in 0..400 {
+            s[k * SR as usize / 2 + i] = if i % 7 < 3 { 0.6 } else { -0.6 };
+        }
+    }
+    let bpm = detect_tempo(&Audio { sample_rate: SR, samples: s }).unwrap();
+    assert!((bpm - 120.0).abs() < 2.0, "{bpm}");
+}
+
+#[test]
+fn wav_round_trip_and_hostile_input() {
+    let d = temp("wav");
+    let a = two_notes();
+    for depth in [Depth::Pcm16, Depth::Pcm24, Depth::Float32] {
+        let f = d.join("a.wav");
+        wav::write(&f, &a, depth).unwrap();
+        let b = wav::read(&f).unwrap();
+        assert_eq!(b.samples.len(), a.samples.len());
+        assert!(a.samples.iter().zip(&b.samples).all(|(x, y)| (x - y).abs() < 1e-3));
+    }
+    let mut bytes = std::fs::read(d.join("a.wav")).unwrap();
+    for cut in 0..80 {
+        let _ = wav::decode(&bytes[..cut]);
+    }
+    for i in 0..44 {
+        let old = bytes[i];
+        bytes[i] = 0xFF;
+        let _ = wav::decode(&bytes);
+        bytes[i] = old;
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn project_round_trip_preserves_edits() {
+    let d = temp("proj");
+    let mut p = demo::project();
+    let ids: Vec<u64> = p.tracks.iter().flat_map(|t| t.notes.iter().map(|n| n.id)).collect();
+    p.edit(&ids, |n| {
+        n.gain_db = -3.0;
+        n.attack = 0.5;
+    });
+    p.tracks[0].sound.harmonics_db[1] = -6.0;
+    let file = d.join("song.mtp");
+    project::save(&mut p, &file).unwrap();
+    let q = project::load(&file).unwrap();
+    assert_eq!(q.tracks.len(), 3);
+    for (a, b) in p.tracks.iter().zip(&q.tracks) {
+        assert_eq!(a.notes, b.notes);
+        assert_eq!(a.sound, b.sound);
+    }
+    assert_eq!(q.chords, p.chords);
+    std::fs::write(&file, "MELOTUNE 1\nbogus 1\n").unwrap();
+    assert!(project::load(&file).is_err());
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn midi_file_is_well_formed() {
+    let p = demo::project();
+    let m = midi::encode(&p);
+    assert_eq!(&m[..4], b"MThd");
+    let mut pos = 14;
+    let mut tracks = 0;
+    while pos < m.len() {
+        assert_eq!(&m[pos..pos + 4], b"MTrk");
+        pos += 8 + u32::from_be_bytes(m[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        tracks += 1;
+    }
+    assert_eq!((pos, tracks), (m.len(), 4));
+}
+
+#[test]
+fn key_detection_on_demo() {
+    let p = demo::project();
+    let (root, _) =
+        music::detect_key(p.tracks[0].notes.iter().map(|n| (n.pitch_orig, n.length as f32))).unwrap();
+    assert!(root < 12);
+}
+
+#[test]
+fn silence_and_tiny_files_do_not_panic() {
+    for len in [0usize, 1, 100, 5000] {
+        for alg in Algorithm::ALL {
+            let p = project_with(Audio { sample_rate: SR, samples: vec![0.0; len] }, alg);
+            assert!(p.tracks[0].notes.is_empty());
+            assert_eq!(render::mix(&p).len(), len);
+        }
+    }
+}
+
+#[test]
+fn version_is_consistent_everywhere() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let v = melotune::VERSION;
+    assert_eq!(v, env!("CARGO_PKG_VERSION"));
+    for file in [
+        "Cargo.toml".to_string(),
+        "README.md".to_string(),
+        "CHANGELOG.md".to_string(),
+        ".github/workflows/build.yml".to_string(),
+        format!("src/melotune_v{v}.rs"),
+        format!("docs/MeloTune_User_Guide_v{v}.md"),
+        format!("docs/MeloTune_Developer_Guide_v{v}.md"),
+    ] {
+        let text = std::fs::read_to_string(root.join(&file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert!(text.contains(v), "{file} does not mention {v}");
+    }
+}
+
+#[test]
+fn reload_survives_retuning_resampling_and_track_removal() {
+    let d = temp("reload");
+    let mut p = demo::project();
+    let mut other = two_notes();
+    other.samples = melotune::dsp::resample(&other.samples, SR, 48_000);
+    other.sample_rate = 48_000;
+    let src = d.join("hi.wav");
+    wav::write(&src, &other, Depth::Float32).unwrap();
+    p.add_track("hi", Some(src.clone()), wav::read(&src).unwrap(), Algorithm::Melodic).unwrap();
+    // The resampled track becomes first, and the reference pitch changes.
+    p.tracks.rotate_right(1);
+    p.a4 = 432.0;
+    let file = d.join("song.mtp");
+    project::save(&mut p, &file).unwrap();
+    let q = project::load(&file).unwrap();
+    assert_eq!(q.sample_rate, SR);
+    assert_eq!(q.a4, 432.0);
+    for (a, b) in p.tracks.iter().zip(&q.tracks) {
+        assert_eq!(a.notes, b.notes);
+        assert_eq!(a.audio.samples.len(), b.audio.samples.len());
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn pitch_macro_ignores_unpitched_tracks() {
+    let mut p = demo::project();
+    let ids: Vec<u64> = p.tracks[2].notes.iter().map(|n| n.id).collect();
+    assert!(!ids.is_empty());
+    macros::correct_pitch(&mut p, &ids, 1.0, 1.0, macros::Snap::Scale);
+    assert!(p.tracks[2].notes.iter().all(|n| !n.is_edited(p.sample_rate)));
+}
+
+#[test]
+fn polyphonic_demo_has_few_ghost_notes() {
+    let p = demo::project();
+    let long: Vec<i32> =
+        p.tracks[1].notes.iter().filter(|n| n.length > 0.3).map(|n| n.pitch_orig.round() as i32).collect();
+    let wanted = [48, 52, 55, 53, 57, 60, 59, 62];
+    let ghosts = long.iter().filter(|m| !wanted.contains(m)).count();
+    assert!(ghosts <= 2, "{long:?}");
+}

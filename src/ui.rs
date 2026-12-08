@@ -1,0 +1,1335 @@
+//! Main window, menus, transport and background jobs.
+
+mod audio;
+mod dialogs;
+mod editor;
+mod state;
+
+use dialogs::{form, Field};
+use fltk::enums::{Align, Color, FrameType, Shortcut};
+use fltk::{app, button, dialog, frame, group, menu, prelude::*, valuator, widget::Widget, window};
+use melotune::macros::{self, Snap};
+use melotune::model::{Algorithm, History, Project, HARMONICS};
+use melotune::music::{self, Chord, ChordQuality, ScaleKind, TempoPoint, Tuning, NOTE_NAMES};
+use melotune::{analysis, demo, midi, project, render, wav, APP_NAME, VERSION};
+use state::{State, Tool};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Msg {
+    Refresh,
+    New,
+    Open,
+    Save,
+    SaveAs,
+    Import,
+    ExportWav,
+    ExportMidi,
+    Quit,
+    Undo,
+    Redo,
+    SelectAll,
+    Reset,
+    Mute,
+    Split,
+    Merge,
+    SetTool(Tool),
+    CorrectPitch,
+    Quantize,
+    Level,
+    ScaleEditor,
+    DetectKey,
+    TempoEditor,
+    DetectTempo,
+    DetectChords,
+    EditChord(f64),
+    SoundEditor,
+    TrackMenu(usize),
+    Play,
+    Record,
+    Seek,
+    ToggleLoop,
+    ToggleClick,
+    ZoomFit,
+    LoadDemo,
+    Help,
+    About,
+    SnapChanged,
+    Scrolled,
+    Inspect(usize),
+    Tick,
+}
+
+/// Results from worker threads.
+enum Job {
+    Reanalysed(Box<Project>),
+    Loaded { project: Box<Project>, path: Option<PathBuf>, errors: Vec<String>, replace: bool },
+    Rendered { data: Vec<f32>, from: f64, range: (f64, f64), looping: bool },
+    Failed(String),
+}
+
+const INSPECTOR: [(&str, f64, f64, f64); 12] = [
+    ("Pitch (MIDI)", 0.0, 127.0, 0.01),
+    ("Start (s)", 0.0, 3600.0, 0.001),
+    ("Length (s)", 0.01, 600.0, 0.001),
+    ("Vibrato %", -200.0, 400.0, 1.0),
+    ("Drift %", -200.0, 400.0, 1.0),
+    ("Glide (ms)", 0.0, 1000.0, 1.0),
+    ("Formant (st)", -12.0, 12.0, 0.1),
+    ("Level (dB)", -60.0, 24.0, 0.1),
+    ("Fade in (s)", 0.0, 30.0, 0.01),
+    ("Fade out (s)", 0.0, 30.0, 0.01),
+    ("Sibilant (dB)", -60.0, 12.0, 0.5),
+    ("Attack %", -100.0, 100.0, 1.0),
+];
+
+struct App {
+    state: Rc<RefCell<State>>,
+    send: app::Sender<Msg>,
+    jobs_tx: mpsc::Sender<Job>,
+    jobs_rx: mpsc::Receiver<Job>,
+    window: window::Window,
+    editor: Widget,
+    tracks: Widget,
+    inspector: Vec<valuator::ValueInput>,
+    inspector_title: frame::Frame,
+    status: frame::Frame,
+    scrollbar: valuator::Scrollbar,
+    snap: menu::Choice,
+    grid: menu::Choice,
+    tools: Vec<button::RadioButton>,
+    player: Option<audio::Player>,
+    recorder: Option<audio::Recorder>,
+    busy: bool,
+}
+
+fn alert(text: &str) {
+    // `@` starts an FLTK symbol escape in labels.
+    dialog::alert_default(&text.replace('@', "@@"));
+}
+
+fn confirm(question: &str) -> bool {
+    dialog::choice2_default(question, "Cancel", "Yes", "") == Some(1)
+}
+
+fn choose_file(
+    kind: dialog::NativeFileChooserType,
+    title: &str,
+    filter: &str,
+    preset: &str,
+) -> Option<PathBuf> {
+    let mut c = dialog::NativeFileChooser::new(kind);
+    c.set_title(title);
+    c.set_filter(filter);
+    c.set_preset_file(preset);
+    c.set_option(dialog::NativeFileChooserOptions::SaveAsConfirm);
+    c.show();
+    let p = c.filename();
+    (!p.as_os_str().is_empty()).then_some(p)
+}
+
+fn with_extension(mut p: PathBuf, ext: &str) -> PathBuf {
+    if p.extension().is_none() {
+        p.set_extension(ext);
+    }
+    p
+}
+
+/// Reads and analyses files off the UI thread.
+fn load_files(mut base: Project, files: Vec<PathBuf>, algorithm: Algorithm) -> Job {
+    let mut errors = Vec::new();
+    let mut opened = None;
+    let mut replace = false;
+    for f in files {
+        if f.extension().is_some_and(|e| e.eq_ignore_ascii_case("mtp")) {
+            match project::load(&f) {
+                Ok(p) => {
+                    base = p;
+                    opened = Some(f);
+                    replace = true;
+                }
+                Err(e) => errors.push(format!("{}: {e}", f.display())),
+            }
+            continue;
+        }
+        let name = f.file_stem().map_or_else(|| "audio".into(), |s| s.to_string_lossy().into_owned());
+        let added = wav::read(&f)
+            .map_err(|e| e.to_string())
+            .and_then(|a| base.add_track(&name, Some(f.clone()), a, algorithm));
+        if let Err(e) = added {
+            errors.push(format!("{}: {e}", f.display()));
+        }
+    }
+    Job::Loaded { project: Box::new(base), path: opened, errors, replace }
+}
+
+impl App {
+    fn status(&mut self, text: &str) {
+        self.status.set_label(&format!("  {}", text.replace('@', "@@")));
+        self.status.redraw();
+    }
+
+    /// Runs `work` on a thread; editing is blocked until it reports back.
+    fn spawn(&mut self, label: &str, work: impl FnOnce() -> Job + Send + 'static) {
+        self.busy = true;
+        self.status(label);
+        let tx = self.jobs_tx.clone();
+        let spawned = std::thread::Builder::new().name("melotune-worker".into()).spawn(move || {
+            let job = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|_| Job::Failed("internal error while processing audio".into()));
+            let _ = tx.send(job);
+            app::awake();
+        });
+        if let Err(e) = spawned {
+            self.busy = false;
+            alert(&format!("Could not start worker: {e}"));
+        }
+        self.set_enabled(!self.busy);
+    }
+
+    fn set_enabled(&mut self, on: bool) {
+        for w in [&mut self.editor, &mut self.tracks] {
+            if on {
+                w.activate();
+            } else {
+                w.deactivate();
+            }
+        }
+    }
+
+    fn fit(&mut self) {
+        let (w, h) = (self.editor.w(), self.editor.h());
+        self.state.borrow_mut().fit(w, h);
+    }
+
+    /// Pushes state into the toolbar, inspector, scrollbar and title.
+    fn refresh(&mut self) {
+        let s = self.state.borrow();
+        let first = s.selection.iter().min().and_then(|id| s.project.note(*id));
+        let values: Option<[f64; 12]> = first.map(|n| {
+            [
+                f64::from(n.pitch),
+                n.start,
+                n.length,
+                f64::from(n.modulation) * 100.0,
+                f64::from(n.drift) * 100.0,
+                f64::from(n.transition) * 1000.0,
+                f64::from(n.formant),
+                f64::from(n.gain_db),
+                f64::from(n.fade_in),
+                f64::from(n.fade_out),
+                f64::from(n.sibilant_db),
+                f64::from(n.attack) * 100.0,
+            ]
+        });
+        for (i, input) in self.inspector.iter_mut().enumerate() {
+            match values {
+                Some(v) => {
+                    input.activate();
+                    let step = INSPECTOR[i].3;
+                    input.set_value((v[i] / step).round() * step);
+                }
+                None => {
+                    input.set_value(0.0);
+                    input.deactivate();
+                }
+            }
+        }
+        let title = match first {
+            Some(n) if s.selection.len() == 1 => format!("Note {}", music::note_name(n.pitch)),
+            Some(_) => format!("{} notes", s.selection.len()),
+            None => "No selection".to_string(),
+        };
+        self.inspector_title.set_label(&title);
+        let visible = f64::from((self.editor.w() - state::KEY_W).max(1)) / s.pps;
+        let total = (s.project.duration() + visible * 0.5).max(visible);
+        // The scrollbar works in milliseconds.
+        self.scrollbar.set_bounds(0.0, ((total - visible) * 1000.0).max(0.0));
+        self.scrollbar.set_slider_size((visible / total).clamp(0.05, 1.0) as f32);
+        self.scrollbar.set_value(s.scroll * 1000.0);
+        let name = s
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map_or_else(|| "untitled".to_string(), |n| n.to_string_lossy().into_owned());
+        let mark = if s.dirty { " *" } else { "" };
+        self.window.set_label(&format!(
+            "{APP_NAME} v{VERSION} - {name}{mark}  [{}, {:.1} BPM]",
+            s.project.scale.name(),
+            s.project.tempo.points()[0].bpm
+        ));
+        drop(s);
+        self.window.redraw();
+    }
+
+    fn stop(&mut self) {
+        self.player = None;
+    }
+
+    fn play(&mut self) {
+        if self.player.is_some() {
+            self.stop();
+            self.status("Stopped");
+            return;
+        }
+        let Some(rate) = audio::output_rate() else {
+            alert("No audio output device is available. File > Export WAV still works.");
+            return;
+        };
+        let s = self.state.borrow();
+        let p = s.project.clone();
+        let range = match s.loop_range {
+            Some(r) => r,
+            None => (0.0, p.duration()),
+        };
+        let from = if s.playhead >= range.0 && s.playhead < range.1 - 0.01 { s.playhead } else { range.0 };
+        let (looping, click) = (s.looping, s.click);
+        drop(s);
+        if range.1 <= range.0 {
+            return;
+        }
+        self.spawn("Rendering...", move || {
+            let mut data = render::mix(&p);
+            data.resize((p.duration() * f64::from(p.sample_rate)).ceil() as usize, 0.0);
+            if click {
+                render::click(&p, &mut data);
+            }
+            let data = melotune::dsp::resample(&data, p.sample_rate, rate);
+            Job::Rendered { data, from, range, looping }
+        });
+    }
+
+    fn record(&mut self) {
+        if let Some(r) = self.recorder.take() {
+            let rate = r.rate;
+            let samples = r.finish();
+            if samples.is_empty() {
+                alert("Nothing was recorded.");
+                return;
+            }
+            let mut p = self.state.borrow().project.clone();
+            self.spawn("Analysing recording...", move || {
+                let name = format!("Recording {}", p.tracks.len() + 1);
+                match p.add_track(&name, None, wav::Audio { sample_rate: rate, samples }, Algorithm::Melodic)
+                {
+                    Ok(_) => {
+                        Job::Loaded { project: Box::new(p), path: None, errors: Vec::new(), replace: false }
+                    }
+                    Err(e) => Job::Failed(e),
+                }
+            });
+            return;
+        }
+        self.stop();
+        match audio::Recorder::start() {
+            Ok(r) => {
+                self.recorder = Some(r);
+                self.status("Recording (10 minute limit)... press Record again to finish");
+            }
+            Err(e) => alert(&format!("Cannot record: {e}")),
+        }
+    }
+
+    fn finish_jobs(&mut self) {
+        while let Ok(job) = self.jobs_rx.try_recv() {
+            self.busy = false;
+            self.set_enabled(true);
+            match job {
+                Job::Loaded { project, path, errors, replace } => {
+                    let first = {
+                        let mut s = self.state.borrow_mut();
+                        let first = replace || s.project.tracks.is_empty();
+                        if replace {
+                            s.history.clear();
+                            s.project = *project;
+                            s.path = path;
+                            s.dirty = false;
+                            s.selection.clear();
+                            s.loop_range = None;
+                            s.playhead = 0.0;
+                        } else if project.tracks.len() > s.project.tracks.len() {
+                            let old = std::mem::replace(&mut s.project, *project);
+                            s.history.push(old);
+                            s.active = s.project.tracks.len() - 1;
+                            s.dirty = true;
+                        }
+                        s.prune();
+                        first
+                    };
+                    if first {
+                        self.fit();
+                    }
+                    self.status("Ready");
+                    if !errors.is_empty() {
+                        alert(&errors.join("\n"));
+                    }
+                }
+                Job::Reanalysed(project) => {
+                    let mut s = self.state.borrow_mut();
+                    s.change(|p| *p = *project);
+                    drop(s);
+                    self.status("Ready");
+                }
+                Job::Rendered { data, from, range, looping } => {
+                    let rate = audio::output_rate().unwrap_or(44_100);
+                    let at = |t: f64| (t * f64::from(rate)) as usize;
+                    match audio::Player::start(data, at(from), (at(range.0), at(range.1)), looping) {
+                        Ok(p) => {
+                            self.player = Some(p);
+                            self.status("Playing (edits are heard on the next start)");
+                        }
+                        Err(e) => alert(&format!("Cannot play: {e}")),
+                    }
+                }
+                Job::Failed(e) => {
+                    self.status("Failed");
+                    alert(&e);
+                }
+            }
+            self.refresh();
+        }
+    }
+
+    /// True when it is fine to throw the current project away.
+    fn may_discard(&self) -> bool {
+        let dirty = self.state.borrow().dirty;
+        !dirty || confirm("Discard unsaved changes?")
+    }
+
+    fn save(&mut self, ask: bool) {
+        let current = self.state.borrow().path.clone();
+        let path = match current {
+            Some(p) if !ask => p,
+            _ => {
+                let Some(p) = choose_file(
+                    dialog::NativeFileChooserType::BrowseSaveFile,
+                    "Save project",
+                    "MeloTune project\t*.mtp",
+                    "song.mtp",
+                ) else {
+                    return;
+                };
+                with_extension(p, "mtp")
+            }
+        };
+        let result = project::save(&mut self.state.borrow_mut().project, &path);
+        match result {
+            Ok(()) => {
+                let mut s = self.state.borrow_mut();
+                s.path = Some(path);
+                s.dirty = false;
+                drop(s);
+                self.status("Saved");
+            }
+            Err(e) => alert(&format!("Save failed: {e}")),
+        }
+    }
+
+    fn pick_algorithm(&self) -> Option<Algorithm> {
+        let v = form(
+            "Detection algorithm",
+            &[Field::Choice {
+                label: "Algorithm",
+                options: Algorithm::ALL.iter().map(|a| a.name().to_string()).collect(),
+                value: 0,
+            }],
+        )?;
+        Algorithm::ALL.get(v[0] as usize).copied()
+    }
+
+    fn import(&mut self) {
+        let mut c = dialog::NativeFileChooser::new(dialog::NativeFileChooserType::BrowseMultiFile);
+        c.set_title("Import WAV audio");
+        c.set_filter("WAV audio\t*.{wav,WAV}");
+        c.show();
+        let files = c.filenames();
+        if files.is_empty() {
+            return;
+        }
+        let Some(alg) = self.pick_algorithm() else { return };
+        let base = self.state.borrow().project.clone();
+        self.spawn("Analysing...", move || load_files(base, files, alg));
+    }
+
+    fn export_wav(&mut self) {
+        let Some(v) = form(
+            "Export audio",
+            &[
+                Field::Choice {
+                    label: "Format",
+                    options: ["16-bit PCM", "24-bit PCM", "32-bit float"].map(String::from).to_vec(),
+                    value: 1,
+                },
+                Field::Choice {
+                    label: "Source",
+                    options: ["Mix", "Active track only"].map(String::from).to_vec(),
+                    value: 0,
+                },
+            ],
+        ) else {
+            return;
+        };
+        let Some(path) = choose_file(
+            dialog::NativeFileChooserType::BrowseSaveFile,
+            "Export WAV",
+            "WAV audio\t*.wav",
+            "export.wav",
+        ) else {
+            return;
+        };
+        let path = with_extension(path, "wav");
+        let depth = [wav::Depth::Pcm16, wav::Depth::Pcm24, wav::Depth::Float32][(v[0] as usize).min(2)];
+        let s = self.state.borrow();
+        // Exporting over a source file would destroy the original recording.
+        let target = std::fs::canonicalize(&path).ok();
+        let clobbers = s.project.tracks.iter().any(|t| {
+            t.path.as_ref().is_some_and(|p| target.is_some() && std::fs::canonicalize(p).ok() == target)
+        });
+        if clobbers {
+            drop(s);
+            alert("That file is the source of a track. Choose a different name.");
+            return;
+        }
+        let samples = match s.project.tracks.get(s.active) {
+            Some(t) if v[1] as usize == 1 => render::render_track(t, s.project.sample_rate, s.project.a4),
+            _ => render::mix(&s.project),
+        };
+        let audio = wav::Audio { sample_rate: s.project.sample_rate, samples };
+        drop(s);
+        match wav::write(&path, &audio, depth) {
+            Ok(()) => self.status("Exported audio"),
+            Err(e) => alert(&format!("Export failed: {e}")),
+        }
+    }
+
+    fn export_midi(&mut self) {
+        let Some(path) = choose_file(
+            dialog::NativeFileChooserType::BrowseSaveFile,
+            "Export MIDI",
+            "MIDI file\t*.mid",
+            "export.mid",
+        ) else {
+            return;
+        };
+        let result = midi::export(&self.state.borrow().project, &with_extension(path, "mid"));
+        match result {
+            Ok(()) => self.status("Exported MIDI"),
+            Err(e) => alert(&format!("Export failed: {e}")),
+        }
+    }
+
+    fn correct_pitch(&mut self) {
+        let current = match self.state.borrow().pitch_snap {
+            Some(Snap::Scale) => 1,
+            Some(Snap::ChordGrid) => 2,
+            _ => 0,
+        };
+        let Some(v) = form(
+            "Correct Pitch macro",
+            &[
+                Field::Slider { label: "Pitch center %", min: 0.0, max: 100.0, step: 1.0, value: 100.0 },
+                Field::Slider { label: "Pitch drift %", min: 0.0, max: 100.0, step: 1.0, value: 50.0 },
+                Field::Choice {
+                    label: "Snap to",
+                    options: ["Chromatic", "Scale", "Chord Grid"].map(String::from).to_vec(),
+                    value: current,
+                },
+            ],
+        ) else {
+            return;
+        };
+        let snap = [Snap::Chromatic, Snap::Scale, Snap::ChordGrid][(v[2] as usize).min(2)];
+        let ids = self.state.borrow().targets();
+        self.state
+            .borrow_mut()
+            .change(|p| macros::correct_pitch(p, &ids, v[0] as f32 / 100.0, v[1] as f32 / 100.0, snap));
+    }
+
+    fn quantize(&mut self) {
+        let mut references = vec!["Tempo grid".to_string()];
+        references.extend(self.state.borrow().project.tracks.iter().map(|t| format!("Track: {}", t.name)));
+        let Some(v) = form(
+            "Quantize Time macro",
+            &[
+                Field::Slider { label: "Intensity %", min: 0.0, max: 100.0, step: 1.0, value: 100.0 },
+                Field::Choice {
+                    label: "Grid",
+                    options: ["1/4", "1/8", "1/12 (triplet)", "1/16", "1/32"]
+                        .map(|s| s.replace('/', ":"))
+                        .to_vec(),
+                    value: 1,
+                },
+                Field::Choice { label: "Reference", options: references, value: 0 },
+            ],
+        ) else {
+            return;
+        };
+        let division = [1, 2, 3, 4, 8][(v[1] as usize).min(4)];
+        let reference = (v[2] as usize).checked_sub(1);
+        let ids = self.state.borrow().targets();
+        self.state
+            .borrow_mut()
+            .change(|p| macros::quantize_time(p, &ids, division, v[0] as f32 / 100.0, reference));
+    }
+
+    fn level(&mut self) {
+        let Some(v) = form(
+            "Leveling macro",
+            &[
+                Field::Slider { label: "Make quiet louder %", min: 0.0, max: 100.0, step: 1.0, value: 60.0 },
+                Field::Slider { label: "Make loud quieter %", min: 0.0, max: 100.0, step: 1.0, value: 60.0 },
+            ],
+        ) else {
+            return;
+        };
+        let ids = self.state.borrow().targets();
+        self.state.borrow_mut().change(|p| macros::level(p, &ids, v[0] as f32 / 100.0, v[1] as f32 / 100.0));
+    }
+
+    fn scale_editor(&mut self) {
+        let (scale, a4) = {
+            let s = self.state.borrow();
+            (s.project.scale, s.project.a4)
+        };
+        let Some(v) = form(
+            "Key, scale and tuning",
+            &[
+                Field::Choice {
+                    label: "Root",
+                    options: NOTE_NAMES.map(String::from).to_vec(),
+                    value: usize::from(scale.root),
+                },
+                Field::Choice {
+                    label: "Scale",
+                    options: ScaleKind::ALL.iter().map(|k| k.name().to_string()).collect(),
+                    value: ScaleKind::ALL.iter().position(|k| *k == scale.kind).unwrap_or(0),
+                },
+                Field::Choice {
+                    label: "Tuning",
+                    options: Tuning::ALL.iter().map(|t| t.name().to_string()).collect(),
+                    value: Tuning::ALL.iter().position(|t| *t == scale.tuning).unwrap_or(0),
+                },
+                Field::Slider { label: "A4 (Hz)", min: 415.0, max: 466.0, step: 0.5, value: f64::from(a4) },
+            ],
+        ) else {
+            return;
+        };
+        self.state.borrow_mut().change(|p| {
+            p.scale.root = v[0] as u8 % 12;
+            p.scale.kind = ScaleKind::ALL[(v[1] as usize).min(ScaleKind::ALL.len() - 1)];
+            p.scale.tuning = Tuning::ALL[(v[2] as usize).min(Tuning::ALL.len() - 1)];
+            // Existing analysis keeps its pitches; shift them to the new reference.
+            let shift = 12.0 * (p.a4 / v[3] as f32).log2();
+            p.a4 = v[3] as f32;
+            for n in p.tracks.iter_mut().flat_map(|t| &mut t.notes) {
+                n.pitch += shift;
+                n.pitch_orig += shift;
+            }
+        });
+    }
+
+    fn detect_key(&mut self) {
+        let found = {
+            let s = self.state.borrow();
+            music::detect_key(
+                s.project
+                    .tracks
+                    .iter()
+                    .filter(|t| t.algorithm.is_pitched())
+                    .flat_map(|t| t.notes.iter().map(|n| (n.pitch, n.length as f32))),
+            )
+        };
+        match found {
+            Some((root, kind)) => {
+                self.state.borrow_mut().change(|p| {
+                    p.scale.root = root;
+                    p.scale.kind = kind;
+                });
+                let name = self.state.borrow().project.scale.name();
+                self.status(&format!("Detected key: {name}"));
+            }
+            None => alert("There are no pitched notes to analyse."),
+        }
+    }
+
+    fn tempo_editor(&mut self) {
+        let (map, beat) = {
+            let s = self.state.borrow();
+            let bar = f64::from(s.project.tempo.beats_per_bar.max(1));
+            let beat = (s.project.tempo.seconds_to_beat(s.playhead) / bar).floor() * bar;
+            (s.project.tempo.clone(), beat)
+        };
+        let current = map.points().iter().rev().find(|p| p.beat <= beat).copied().unwrap_or(map.points()[0]);
+        let Some(v) = form(
+            "Tempo at playhead bar",
+            &[
+                Field::Slider { label: "BPM", min: 20.0, max: 300.0, step: 0.1, value: current.bpm },
+                Field::Choice {
+                    label: "To next change",
+                    options: ["Hold (sudden)", "Ramp (gradual)"].map(String::from).to_vec(),
+                    value: usize::from(current.ramp),
+                },
+                Field::Slider {
+                    label: "Beats per bar",
+                    min: 1.0,
+                    max: 12.0,
+                    step: 1.0,
+                    value: f64::from(map.beats_per_bar),
+                },
+            ],
+        ) else {
+            return;
+        };
+        self.state.borrow_mut().change(|p| {
+            p.tempo.beats_per_bar = v[2] as u32;
+            p.tempo.set(TempoPoint { beat, bpm: v[0], ramp: v[1] as usize == 1 });
+        });
+    }
+
+    fn detect_tempo(&mut self) {
+        let found = {
+            let s = self.state.borrow();
+            s.project.tracks.get(s.active).and_then(|t| analysis::detect_tempo(&t.audio))
+        };
+        match found {
+            Some(bpm) => {
+                self.state.borrow_mut().change(|p| p.tempo = music::TempoMap::constant(bpm));
+                self.status(&format!("Detected tempo: {bpm} BPM"));
+            }
+            None => alert("Could not find a tempo in the active track (needs 3 s of rhythmic audio)."),
+        }
+    }
+
+    fn edit_chord(&mut self, time: f64) {
+        let existing = {
+            let s = self.state.borrow();
+            s.project.chords.iter().find(|c| (c.time - time).abs() < 0.05).copied()
+        };
+        let mut roots = NOTE_NAMES.map(String::from).to_vec();
+        roots.push("(remove)".into());
+        let Some(v) = form(
+            "Chord track entry",
+            &[
+                Field::Choice {
+                    label: "Root",
+                    options: roots,
+                    value: existing.map_or(0, |c| usize::from(c.root)),
+                },
+                Field::Choice {
+                    label: "Quality",
+                    options: ChordQuality::ALL
+                        .iter()
+                        .map(|q| if q.suffix().is_empty() { "major".into() } else { q.suffix().to_string() })
+                        .collect(),
+                    value: existing
+                        .and_then(|c| ChordQuality::ALL.iter().position(|q| *q == c.quality))
+                        .unwrap_or(0),
+                },
+            ],
+        ) else {
+            return;
+        };
+        self.state.borrow_mut().change(|p| {
+            p.chords.retain(|c| (c.time - time).abs() >= 0.05);
+            if (v[0] as usize) < 12 {
+                let quality = ChordQuality::ALL[(v[1] as usize).min(ChordQuality::ALL.len() - 1)];
+                p.chords.push(Chord { time, root: v[0] as u8, quality });
+                p.chords.sort_by(|a, b| a.time.total_cmp(&b.time));
+            }
+        });
+    }
+
+    fn sound_editor(&mut self) {
+        let Some((index, name, sound)) = ({
+            let s = self.state.borrow();
+            s.project.tracks.get(s.active).map(|t| (s.active, t.name.clone(), t.sound))
+        }) else {
+            return;
+        };
+        let mut win =
+            window::Window::default().with_size(HARMONICS as i32 * 32 + 20, 290).with_label("Sound Editor");
+        dialogs::center(&mut win);
+        win.make_modal(true);
+        let mut title = frame::Frame::new(10, 4, 500, 20, None);
+        title.set_label(&format!("{} - harmonic levels (dB)", name.replace('@', "@@")));
+        title.set_align(Align::Left | Align::Inside);
+        let sliders: Vec<valuator::Slider> = (0..HARMONICS)
+            .map(|i| {
+                let mut s = valuator::Slider::new(14 + i as i32 * 32, 30, 24, 170, None);
+                // Reversed bounds put boost at the top.
+                s.set_bounds(18.0, -48.0);
+                s.set_value(f64::from(sound.harmonics_db[i]));
+                let mut l = frame::Frame::new(14 + i as i32 * 32, 202, 24, 16, None);
+                l.set_label(&(i + 1).to_string());
+                s
+            })
+            .collect();
+        let mut tilt = valuator::HorValueSlider::new(110, 224, 300, 22, None);
+        let mut l = frame::Frame::new(10, 224, 100, 22, "Tilt dB/oct");
+        l.set_align(Align::Left | Align::Inside);
+        tilt.set_bounds(-12.0, 12.0);
+        tilt.set_step(0.5, 1);
+        tilt.set_value(f64::from(sound.tilt_db));
+        let mut flat = button::Button::new(14, 256, 80, 26, "Flat");
+        let mut ok = button::ReturnButton::new(HARMONICS as i32 * 32 - 80, 256, 90, 26, "Apply");
+        win.end();
+        win.show();
+        let applied = Rc::new(std::cell::Cell::new(false));
+        let a = applied.clone();
+        let mut w = win.clone();
+        ok.set_callback(move |_| {
+            a.set(true);
+            w.hide();
+        });
+        let mut copies = sliders.clone();
+        let mut t = tilt.clone();
+        flat.set_callback(move |_| {
+            copies.iter_mut().for_each(|s| s.set_value(0.0));
+            t.set_value(0.0);
+            app::redraw();
+        });
+        while win.shown() {
+            if !app::wait() {
+                break;
+            }
+        }
+        if applied.get() {
+            self.state.borrow_mut().change(|p| {
+                if let Some(t) = p.tracks.get_mut(index) {
+                    for (i, s) in sliders.iter().enumerate() {
+                        t.sound.harmonics_db[i] = s.value().round() as f32;
+                    }
+                    t.sound.tilt_db = tilt.value() as f32;
+                }
+            });
+        }
+        window::Window::delete(win);
+    }
+
+    fn track_menu(&mut self, index: usize) {
+        let Some((gain, name, algorithm)) =
+            self.state.borrow().project.tracks.get(index).map(|t| (t.gain_db, t.name.clone(), t.algorithm))
+        else {
+            return;
+        };
+        let popup = menu::MenuItem::new(&["Rename", "Volume", "Change algorithm", "Remove track"]);
+        let Some(choice) = popup.popup(app::event_x(), app::event_y()).and_then(|c| c.label()) else {
+            return;
+        };
+        match choice.as_str() {
+            "Rename" => {
+                if let Some(n) = dialog::input_default("Track name", &name) {
+                    let n = n.trim().replace(['\n', '\r'], " ");
+                    if !n.is_empty() {
+                        self.state.borrow_mut().change(|p| p.tracks[index].name = n);
+                    }
+                }
+            }
+            "Volume" => {
+                if let Some(v) = form(
+                    "Track volume",
+                    &[Field::Slider {
+                        label: "Gain (dB)",
+                        min: -48.0,
+                        max: 12.0,
+                        step: 0.5,
+                        value: f64::from(gain),
+                    }],
+                ) {
+                    self.state.borrow_mut().change(|p| p.tracks[index].gain_db = v[0] as f32);
+                }
+            }
+            "Change algorithm" => {
+                let Some(alg) = self.pick_algorithm() else { return };
+                if alg == algorithm || !confirm("Re-detect notes? Note edits on this track are lost.") {
+                    return;
+                }
+                let mut p = self.state.borrow().project.clone();
+                self.spawn("Analysing...", move || {
+                    p.set_algorithm(index, alg);
+                    Job::Reanalysed(Box::new(p))
+                });
+            }
+            "Remove track" if confirm("Remove this track?") => {
+                self.state.borrow_mut().change(|p| {
+                    p.tracks.remove(index);
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        // While a worker runs only passive messages are honoured.
+        if self.busy && !matches!(msg, Msg::Tick | Msg::Quit | Msg::Refresh | Msg::Help | Msg::About) {
+            return;
+        }
+        match msg {
+            Msg::Tick => {
+                if let Some(p) = &self.player {
+                    let t = p.seconds();
+                    let done = p.finished();
+                    let mut s = self.state.borrow_mut();
+                    s.playhead = t;
+                    let visible = f64::from((self.editor.w() - state::KEY_W).max(1)) / s.pps;
+                    if t < s.scroll || t > s.scroll + visible * 0.95 {
+                        s.scroll = (t - visible * 0.1).max(0.0);
+                    }
+                    drop(s);
+                    if done {
+                        self.stop();
+                        self.status("Stopped");
+                    }
+                    self.editor.redraw();
+                }
+                return;
+            }
+            Msg::Refresh => {}
+            Msg::New => {
+                if self.may_discard() {
+                    self.stop();
+                    let mut s = self.state.borrow_mut();
+                    s.project = Project::default();
+                    s.history = History::default();
+                    s.path = None;
+                    s.dirty = false;
+                    s.loop_range = None;
+                    s.playhead = 0.0;
+                    s.prune();
+                }
+            }
+            Msg::Open => {
+                if self.may_discard() {
+                    if let Some(f) = choose_file(
+                        dialog::NativeFileChooserType::BrowseFile,
+                        "Open project",
+                        "MeloTune project\t*.mtp",
+                        "",
+                    ) {
+                        self.stop();
+                        self.spawn("Opening...", move || load_files(Project::default(), vec![f], Algorithm::Melodic));
+                    }
+                }
+            }
+            Msg::Save => self.save(false),
+            Msg::SaveAs => self.save(true),
+            Msg::Import => self.import(),
+            Msg::ExportWav => self.export_wav(),
+            Msg::ExportMidi => self.export_midi(),
+            Msg::Quit => {
+                if self.may_discard() {
+                    self.stop();
+                    app::quit();
+                    return;
+                }
+            }
+            Msg::Undo | Msg::Redo => {
+                let mut s = self.state.borrow_mut();
+                let s = &mut *s;
+                let moved = if matches!(msg, Msg::Undo) {
+                    s.history.undo(&mut s.project)
+                } else {
+                    s.history.redo(&mut s.project)
+                };
+                s.dirty |= moved;
+                s.prune();
+            }
+            Msg::SelectAll => {
+                let mut s = self.state.borrow_mut();
+                s.selection =
+                    s.project.tracks.iter().filter(|t| t.visible).flat_map(|t| t.notes.iter().map(|n| n.id)).collect();
+            }
+            Msg::Reset => {
+                let ids = self.state.borrow().targets();
+                self.state.borrow_mut().change(|p| {
+                    let rate = p.sample_rate;
+                    p.edit(&ids, |n| n.reset(rate));
+                });
+            }
+            Msg::Mute => {
+                let ids: Vec<u64> = self.state.borrow().selection.iter().copied().collect();
+                if !ids.is_empty() {
+                    self.state.borrow_mut().change(|p| p.edit(&ids, |n| n.muted = !n.muted));
+                }
+            }
+            Msg::Split => {
+                let (ids, at) = {
+                    let s = self.state.borrow();
+                    (s.targets(), s.playhead)
+                };
+                self.state.borrow_mut().change(|p| {
+                    for id in ids {
+                        p.split_note(id, at);
+                    }
+                });
+            }
+            Msg::Merge => {
+                let mut ids: Vec<u64> = self.state.borrow().selection.iter().copied().collect();
+                ids.sort_unstable();
+                if let Some(first) = {
+                    let s = self.state.borrow();
+                    ids.iter().filter_map(|i| s.project.note(*i)).min_by_key(|n| n.src_start).map(|n| n.id)
+                } {
+                    self.state.borrow_mut().change(|p| {
+                        p.merge_with_next(first);
+                    });
+                }
+            }
+            Msg::SetTool(t) => {
+                self.state.borrow_mut().tool = t;
+                for (b, tool) in self.tools.iter_mut().zip(Tool::ALL) {
+                    b.set_value(tool == t);
+                }
+                self.status(t.hint());
+            }
+            Msg::CorrectPitch => self.correct_pitch(),
+            Msg::Quantize => self.quantize(),
+            Msg::Level => self.level(),
+            Msg::ScaleEditor => self.scale_editor(),
+            Msg::DetectKey => self.detect_key(),
+            Msg::TempoEditor => self.tempo_editor(),
+            Msg::DetectTempo => self.detect_tempo(),
+            Msg::DetectChords => {
+                let chords = analysis::detect_chords(&self.state.borrow().project);
+                self.state.borrow_mut().change(|p| p.chords = chords);
+            }
+            Msg::EditChord(t) => self.edit_chord(t),
+            Msg::SoundEditor => self.sound_editor(),
+            Msg::TrackMenu(i) => self.track_menu(i),
+            Msg::Play => self.play(),
+            Msg::Record => self.record(),
+            Msg::Seek => {
+                if self.player.is_some() {
+                    self.stop();
+                    self.play();
+                }
+            }
+            Msg::ToggleLoop => {
+                let mut s = self.state.borrow_mut();
+                s.looping = !s.looping;
+                let on = s.looping;
+                drop(s);
+                self.status(if on { "Loop on (drag on the ruler to set a range)" } else { "Loop off" });
+            }
+            Msg::ToggleClick => {
+                let mut s = self.state.borrow_mut();
+                s.click = !s.click;
+                let on = s.click;
+                drop(s);
+                self.status(if on { "Metronome on" } else { "Metronome off" });
+            }
+            Msg::ZoomFit => self.fit(),
+            Msg::LoadDemo => {
+                if self.may_discard() {
+                    self.stop();
+                    self.spawn("Building demo session...", || Job::Loaded {
+                        project: Box::new(demo::project()),
+                        path: None,
+                        errors: Vec::new(),
+                        replace: true,
+                    });
+                }
+            }
+            Msg::Help => dialog::message_default(
+                "Space play/stop    Ctrl+Z / Ctrl+Y undo/redo\n1-9, 0 tools    arrows nudge (Shift = 10 cents)\n\
+                 Wheel scroll pitch    Shift+wheel scroll time\nCtrl+wheel zoom time    Alt+wheel zoom pitch\n\
+                 Alt while dragging bypasses snapping",
+            ),
+            Msg::About => dialog::message_default(&format!(
+                "{APP_NAME} v{VERSION}\nNote-based pitch and time editor.\nRust + FLTK."
+            )),
+            Msg::SnapChanged => {
+                let mut s = self.state.borrow_mut();
+                s.pitch_snap = match self.snap.value() {
+                    1 => Some(Snap::Chromatic),
+                    2 => Some(Snap::Scale),
+                    3 => Some(Snap::ChordGrid),
+                    _ => None,
+                };
+                s.time_snap = self.grid.value() > 0;
+                s.division = [4, 1, 2, 3, 4, 8][(self.grid.value().max(0) as usize).min(5)];
+            }
+            Msg::Scrolled => self.state.borrow_mut().scroll = self.scrollbar.value() / 1000.0,
+            Msg::Inspect(i) => {
+                let v = self.inspector[i].value().clamp(INSPECTOR[i].1, INSPECTOR[i].2);
+                let ids: Vec<u64> = self.state.borrow().selection.iter().copied().collect();
+                if !ids.is_empty() && v.is_finite() {
+                    let f = v as f32;
+                    self.state.borrow_mut().change(|p| {
+                        p.edit(&ids, |n| match i {
+                            0 => n.pitch = f,
+                            1 => n.start = v,
+                            2 => n.length = v,
+                            3 => n.modulation = f / 100.0,
+                            4 => n.drift = f / 100.0,
+                            5 => n.transition = f / 1000.0,
+                            6 => n.formant = f,
+                            7 => n.gain_db = f,
+                            8 => n.fade_in = f,
+                            9 => n.fade_out = f,
+                            10 => n.sibilant_db = f,
+                            _ => n.attack = f / 100.0,
+                        });
+                    });
+                }
+            }
+        }
+        self.refresh();
+    }
+}
+
+const MENU: [(&str, Msg); 32] = [
+    ("&File/&New", Msg::New),
+    ("&File/&Open project", Msg::Open),
+    ("&File/&Save", Msg::Save),
+    ("&File/Save &as", Msg::SaveAs),
+    ("&File/&Import audio", Msg::Import),
+    ("&File/&Export WAV", Msg::ExportWav),
+    ("&File/Export &MIDI", Msg::ExportMidi),
+    ("&File/&Quit", Msg::Quit),
+    ("&Edit/&Undo", Msg::Undo),
+    ("&Edit/&Redo", Msg::Redo),
+    ("&Edit/Select &all", Msg::SelectAll),
+    ("&Edit/Re&set notes to original", Msg::Reset),
+    ("&Edit/&Mute selection", Msg::Mute),
+    ("&Edit/S&plit at playhead", Msg::Split),
+    ("&Edit/&Glue to next note", Msg::Merge),
+    ("&Macros/Correct &Pitch", Msg::CorrectPitch),
+    ("&Macros/&Quantize Time", Msg::Quantize),
+    ("&Macros/&Leveling", Msg::Level),
+    ("&Song/&Key, scale and tuning", Msg::ScaleEditor),
+    ("&Song/&Detect key", Msg::DetectKey),
+    ("&Song/&Tempo editor", Msg::TempoEditor),
+    ("&Song/Detect t&empo", Msg::DetectTempo),
+    ("&Song/Detect &chords", Msg::DetectChords),
+    ("&Song/&Sound Editor", Msg::SoundEditor),
+    ("&Transport/&Play or stop", Msg::Play),
+    ("&Transport/&Record", Msg::Record),
+    ("&Transport/&Loop", Msg::ToggleLoop),
+    ("&Transport/&Metronome", Msg::ToggleClick),
+    ("&View/&Fit", Msg::ZoomFit),
+    ("&Help/Load &demo", Msg::LoadDemo),
+    ("&Help/&Shortcuts", Msg::Help),
+    ("&Help/&About", Msg::About),
+];
+
+fn shortcut(msg: Msg) -> Shortcut {
+    let ctrl = |c: char| Shortcut::Ctrl | c;
+    match msg {
+        Msg::New => ctrl('n'),
+        Msg::Open => ctrl('o'),
+        Msg::Save => ctrl('s'),
+        Msg::SaveAs => Shortcut::Ctrl | Shortcut::Shift | 's',
+        Msg::Import => ctrl('i'),
+        Msg::ExportWav => ctrl('e'),
+        Msg::Quit => ctrl('q'),
+        Msg::Undo => ctrl('z'),
+        Msg::Redo => ctrl('y'),
+        Msg::SelectAll => ctrl('a'),
+        Msg::Mute => ctrl('m'),
+        Msg::Split => ctrl('k'),
+        Msg::Merge => ctrl('j'),
+        Msg::CorrectPitch => ctrl('1'),
+        Msg::Quantize => ctrl('2'),
+        Msg::Level => ctrl('3'),
+        Msg::ZoomFit => ctrl('f'),
+        Msg::Record => ctrl('r'),
+        Msg::ToggleLoop => ctrl('l'),
+        _ => Shortcut::None,
+    }
+}
+
+pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
+    let application = app::App::default().with_scheme(app::Scheme::Gtk);
+    app::background(60, 62, 68);
+    app::background2(40, 42, 46);
+    app::foreground(230, 230, 230);
+    // Enables fltk's thread wake-up used by worker threads.
+    app::lock().map_err(|e| e.to_string())?;
+    let (send, receive) = app::channel::<Msg>();
+    let (jobs_tx, jobs_rx) = mpsc::channel();
+    let state = Rc::new(RefCell::new(State::new()));
+
+    let mut win = window::Window::default().with_size(1280, 780).with_label(APP_NAME);
+    let mut column = group::Flex::default_fill().column();
+    column.set_pad(2);
+
+    let mut bar = menu::MenuBar::default();
+    for (path, msg) in MENU {
+        bar.add_emit(path, shortcut(msg), menu::MenuFlag::Normal, send, msg);
+    }
+    column.fixed(&bar, 25);
+
+    let mut toolbar = group::Flex::default().row();
+    toolbar.set_pad(2);
+    let mut tools = Vec::new();
+    for tool in Tool::ALL {
+        let mut b = button::RadioButton::default().with_label(tool.label());
+        b.set_frame(FrameType::GtkUpBox);
+        b.set_down_frame(FrameType::GtkDownBox);
+        b.set_selection_color(Color::from_rgb(70, 120, 190));
+        b.set_label_size(12);
+        b.set_tooltip(tool.hint());
+        b.set_value(tool == Tool::Main);
+        b.clear_visible_focus();
+        b.emit(send, Msg::SetTool(tool));
+        toolbar.fixed(&b, 52);
+        tools.push(b);
+    }
+    let mut snap_label = frame::Frame::default().with_label("Pitch snap");
+    snap_label.set_label_size(11);
+    toolbar.fixed(&snap_label, 60);
+    let mut snap = menu::Choice::default();
+    snap.add_choice("Off|Chromatic|Scale|Chord Grid");
+    snap.set_value(1);
+    snap.emit(send, Msg::SnapChanged);
+    toolbar.fixed(&snap, 102);
+    let mut grid_label = frame::Frame::default().with_label("Time snap");
+    grid_label.set_label_size(11);
+    toolbar.fixed(&grid_label, 56);
+    let mut grid = menu::Choice::default();
+    grid.add_choice("Off|Beat|Half beat|Triplet|Quarter beat|Eighth beat");
+    grid.set_value(0);
+    grid.emit(send, Msg::SnapChanged);
+    toolbar.fixed(&grid, 90);
+    frame::Frame::default();
+    for (label, msg, width) in [
+        ("Play", Msg::Play, 52),
+        ("Record", Msg::Record, 56),
+        ("Loop", Msg::ToggleLoop, 46),
+        ("Click", Msg::ToggleClick, 46),
+    ] {
+        let mut b = button::Button::default().with_label(label);
+        b.set_label_size(12);
+        b.clear_visible_focus();
+        b.emit(send, msg);
+        toolbar.fixed(&b, width);
+    }
+    toolbar.end();
+    column.fixed(&toolbar, 28);
+
+    let mut middle = group::Flex::default().row();
+    let mut tracks = Widget::default();
+    middle.fixed(&tracks, 180);
+    let mut editor_widget = Widget::default();
+
+    let mut side = group::Flex::default().column();
+    side.set_pad(3);
+    side.set_margin(4);
+    let inspector_title = frame::Frame::default().with_label("No selection");
+    side.fixed(&inspector_title, 24);
+    let mut inspector = Vec::new();
+    for (i, (label, min, max, step)) in INSPECTOR.iter().enumerate() {
+        let mut row = group::Flex::default().row();
+        let mut l = frame::Frame::default().with_label(label);
+        l.set_align(Align::Left | Align::Inside);
+        l.set_label_size(11);
+        let mut input = valuator::ValueInput::default();
+        input.set_bounds(*min, *max);
+        input.set_step(*step, 1);
+        // Typed text is applied on Enter or focus loss.
+        input.set_soft(false);
+        input.set_text_size(11);
+        input.emit(send, Msg::Inspect(i));
+        row.fixed(&input, 76);
+        row.end();
+        side.fixed(&row, 22);
+        inspector.push(input);
+    }
+    for (label, msg) in [
+        ("Correct Pitch...", Msg::CorrectPitch),
+        ("Quantize Time...", Msg::Quantize),
+        ("Leveling...", Msg::Level),
+        ("Sound Editor...", Msg::SoundEditor),
+    ] {
+        let mut b = button::Button::default().with_label(label);
+        b.set_label_size(12);
+        b.emit(send, msg);
+        side.fixed(&b, 26);
+    }
+    frame::Frame::default();
+    side.end();
+    middle.fixed(&side, 190);
+    middle.end();
+
+    let mut scrollbar = valuator::Scrollbar::default();
+    scrollbar.set_type(valuator::ScrollbarType::Horizontal);
+    scrollbar.emit(send, Msg::Scrolled);
+    column.fixed(&scrollbar, 16);
+    let mut status = frame::Frame::default().with_label("  Ready");
+    status.set_align(Align::Left | Align::Inside);
+    status.set_label_size(12);
+    column.fixed(&status, 20);
+    column.end();
+    win.resizable(&column);
+    win.size_range(1180, 560, 0, 0);
+    win.end();
+
+    editor::attach_editor(&mut editor_widget, state.clone(), send);
+    editor::attach_tracks(&mut tracks, state.clone(), send);
+    win.set_callback(move |_| {
+        // Escape must not close the window and lose work.
+        if app::event() == fltk::enums::Event::Close {
+            send.send(Msg::Quit);
+        }
+    });
+    // Space toggles playback wherever the focus is.
+    win.handle(move |_, ev| {
+        if ev == fltk::enums::Event::Shortcut || ev == fltk::enums::Event::KeyDown {
+            if app::event_key() == fltk::enums::Key::from_char(' ') {
+                send.send(Msg::Play);
+                return true;
+            }
+            let digit = app::event_text().chars().next().and_then(|c| c.to_digit(10));
+            if let Some(d) = digit.filter(|_| !app::event_state().contains(Shortcut::Ctrl)) {
+                let i = if d == 0 { 9 } else { d as usize - 1 };
+                send.send(Msg::SetTool(Tool::ALL[i]));
+                return true;
+            }
+        }
+        false
+    });
+    win.show();
+
+    app::add_timeout3(0.04, move |handle| {
+        send.send(Msg::Tick);
+        app::repeat_timeout3(0.04, handle);
+    });
+
+    let mut main = App {
+        state,
+        send,
+        jobs_tx,
+        jobs_rx,
+        window: win,
+        editor: editor_widget,
+        tracks,
+        inspector,
+        inspector_title,
+        status,
+        scrollbar,
+        snap,
+        grid,
+        tools,
+        player: None,
+        recorder: None,
+        busy: false,
+    };
+    main.fit();
+    main.refresh();
+    if with_demo {
+        main.send.send(Msg::LoadDemo);
+    } else if !files.is_empty() {
+        main.spawn("Loading...", move || load_files(Project::default(), files, Algorithm::Melodic));
+    }
+    while application.wait() {
+        main.finish_jobs();
+        while let Some(msg) = receive.recv() {
+            main.handle(msg);
+        }
+    }
+    Ok(())
+}
