@@ -2,6 +2,7 @@
 
 mod audio;
 mod autosave;
+mod commands;
 mod dialogs;
 mod editor;
 mod input_ui;
@@ -11,7 +12,7 @@ use dialogs::{form, Field};
 use fltk::enums::{Align, CallbackTrigger, Color, FrameType, Shortcut};
 use fltk::{app, button, dialog, frame, group, menu, misc, prelude::*, valuator, widget::Widget, window};
 use melotune::macros::{self, Snap};
-use melotune::model::{Algorithm, History, Project, HARMONICS, MAX_TRACKS};
+use melotune::model::{Algorithm, Clipboard, History, Project, HARMONICS, MAX_TRACKS};
 use melotune::music::{self, Chord, ChordQuality, ScaleKind, TempoPoint, Tuning, NOTE_NAMES};
 use melotune::progress::Monitor;
 use melotune::{analysis, demo, midi, project, recovery, render, wav, APP_NAME, VERSION};
@@ -20,6 +21,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Msg {
@@ -67,6 +69,17 @@ pub enum Msg {
     Cancel,
     Recover,
     Tick,
+    Space,
+    Copy,
+    Cut,
+    Paste,
+    Delete,
+    RestoreDeleted,
+    CustomScale,
+    SetBarOne,
+    AssignBeat,
+    AutoStretch,
+    Shortcuts,
 }
 
 /// Results from worker threads.
@@ -80,7 +93,7 @@ enum Job {
     Failed(String),
 }
 
-const INSPECTOR: [(&str, f64, f64, f64); 12] = [
+const INSPECTOR: [(&str, f64, f64, f64); 14] = [
     ("Pitch (MIDI)", 0.0, 127.0, 0.01),
     ("Start (s)", 0.0, 3600.0, 0.001),
     ("Length (s)", 0.01, 600.0, 0.001),
@@ -93,7 +106,12 @@ const INSPECTOR: [(&str, f64, f64, f64); 12] = [
     ("Fade out (s)", 0.0, 30.0, 0.01),
     ("Sibilant (dB)", -60.0, 12.0, 0.5),
     ("Attack %", -100.0, 100.0, 1.0),
+    ("Vol glide (ms)", 0.0, 1000.0, 1.0),
+    ("Fmt glide (ms)", 0.0, 1000.0, 1.0),
 ];
+
+/// A second Space within this time returns to the first note.
+const DOUBLE_SPACE: Duration = Duration::from_millis(400);
 
 struct App {
     state: Rc<RefCell<State>>,
@@ -125,6 +143,12 @@ struct App {
     /// The status row, re-laid out when the bar or Cancel appear.
     footer: group::Flex,
     autosave: autosave::Keeper,
+    menu: menu::MenuBar,
+    keys: melotune::shortcuts::Overrides,
+    clipboard: Clipboard,
+    last_space: Option<Instant>,
+    /// The running job is a playback render, which Space may cancel.
+    rendering: bool,
 }
 
 fn alert(text: &str) {
@@ -231,6 +255,7 @@ impl App {
         // A fresh monitor: cancelling one job cannot affect the next.
         self.monitor = Arc::new(Monitor::default());
         let monitor = self.monitor.clone();
+        self.rendering = false;
         self.busy = true;
         self.status(label);
         let tx = self.jobs_tx.clone();
@@ -296,7 +321,7 @@ impl App {
         let s = self.state.borrow();
         let first = s.selection.iter().min().and_then(|id| s.project.note(*id));
         self.inspected = s.selection.iter().copied().collect();
-        let values: Option<[f64; 12]> = first.map(|n| {
+        let values: Option<[f64; 14]> = first.map(|n| {
             [
                 f64::from(n.pitch),
                 n.start,
@@ -310,6 +335,8 @@ impl App {
                 f64::from(n.fade_out),
                 f64::from(n.sibilant_db),
                 f64::from(n.attack) * 100.0,
+                f64::from(n.level_glide) * 1000.0,
+                f64::from(n.formant_glide) * 1000.0,
             ]
         });
         for (i, input) in self.inspector.iter_mut().enumerate() {
@@ -389,6 +416,93 @@ impl App {
             };
             Job::Rendered { data, rate, from, range, looping }
         });
+        self.rendering = self.busy;
+    }
+
+    /// Space plays or stops; pressed twice quickly it returns to the first note.
+    fn space(&mut self) {
+        let now = Instant::now();
+        let double = self.last_space.is_some_and(|t| now.duration_since(t) < DOUBLE_SPACE);
+        self.last_space = (!double).then_some(now);
+        // Imports, exports and analysis are never interrupted by Space.
+        if self.busy && !self.rendering {
+            return;
+        }
+        if self.busy {
+            // The first press is still rendering: call it off.
+            self.monitor.cancel();
+        }
+        if double {
+            self.stop();
+            self.go_to_first_note();
+            self.status("Back to the first note");
+        } else if !self.busy {
+            self.play();
+        }
+    }
+
+    fn go_to_first_note(&mut self) {
+        let mut s = self.state.borrow_mut();
+        let first = s
+            .project
+            .tracks
+            .iter()
+            .filter(|t| t.visible)
+            .flat_map(|t| &t.notes)
+            .filter(|n| n.live())
+            .min_by(|a, b| a.start.total_cmp(&b.start))
+            .map(|n| (n.start, n.pitch));
+        let (start, pitch) = first.map_or((0.0, None), |f| (f.0, Some(f.1)));
+        s.playhead = start;
+        let visible = f64::from((self.editor.w() - state::KEY_W).max(1)) / s.pps;
+        s.scroll = (start - visible * 0.1).max(0.0);
+        // Bring the note into the pitch range too if it is out of view.
+        if let Some(p) = pitch {
+            let rows = (f64::from(self.editor.h() - state::RULER_H - state::CHORD_H) / s.row) as f32;
+            if p > s.top - 1.0 || p < s.top - rows + 1.0 {
+                s.top = (p + rows / 2.0).clamp(12.0, 127.0);
+            }
+        }
+    }
+
+    fn copy(&mut self) -> Vec<u64> {
+        let ids: Vec<u64> = self.state.borrow().selection.iter().copied().collect();
+        if ids.is_empty() {
+            self.status("Select notes first");
+        } else {
+            self.clipboard = self.state.borrow().project.copy_notes(&ids);
+            self.status(&format!("Copied {} note(s)", self.clipboard.len()));
+        }
+        ids
+    }
+
+    fn delete(&mut self, ids: &[u64]) {
+        if !ids.is_empty() {
+            let mut s = self.state.borrow_mut();
+            s.drag = state::Drag::None;
+            s.change(|p| p.delete_notes(ids));
+        }
+    }
+
+    /// Pastes at the playhead, on the grid when time snap is on.
+    fn paste(&mut self) {
+        let mut ids = Vec::new();
+        {
+            let mut s = self.state.borrow_mut();
+            let at = if s.time_snap {
+                s.project.tempo.snap_seconds(s.playhead, s.division).max(0.0)
+            } else {
+                s.playhead
+            };
+            let clipboard = &self.clipboard;
+            s.change(|p| ids = p.paste(clipboard, at));
+            s.selection = ids.iter().copied().collect();
+        }
+        if ids.is_empty() {
+            self.status("Nothing to paste: copy notes from a track of this project first");
+        } else {
+            self.status(&format!("Pasted {} note(s) at the playhead", ids.len()));
+        }
     }
 
     fn record(&mut self) {
@@ -481,6 +595,8 @@ impl App {
                 Job::Exported(message) => self.status(&message),
                 Job::Cancelled => self.status("Cancelled"),
                 Job::Restored { project, orphan } => self.restore(*project, *orphan),
+                // v1.3.0: a render called off just as it finished stays silent.
+                Job::Rendered { .. } if self.monitor.cancelled() => {}
                 Job::Rendered { data, rate, from, range, looping } => {
                     let at = |t: f64| (t * f64::from(rate)) as usize;
                     match audio::Player::start(data, at(from), (at(range.0), at(range.1)), looping) {
@@ -759,16 +875,15 @@ impl App {
     }
 
     fn detect_key(&mut self) {
-        let found = {
-            let s = self.state.borrow();
-            music::detect_key(
-                s.project
-                    .tracks
-                    .iter()
-                    .filter(|t| t.algorithm.is_pitched())
-                    .flat_map(|t| t.notes.iter().map(|n| (n.pitch, n.length as f32))),
-            )
-        };
+        let found =
+            {
+                let s = self.state.borrow();
+                music::detect_key(
+                    s.project.tracks.iter().filter(|t| t.algorithm.is_pitched()).flat_map(|t| {
+                        t.notes.iter().filter(|n| n.live()).map(|n| (n.pitch, n.length as f32))
+                    }),
+                )
+            };
         match found {
             Some((root, kind)) => {
                 self.state.borrow_mut().change(|p| {
@@ -783,15 +898,16 @@ impl App {
     }
 
     fn tempo_editor(&mut self) {
-        let (map, beat) = {
+        let (map, beat, beats) = {
             let s = self.state.borrow();
-            let bar = f64::from(s.project.tempo.beats_per_bar.max(1));
-            let beat = (s.project.tempo.seconds_to_beat(s.playhead) / bar).floor() * bar;
-            (s.project.tempo.clone(), beat)
+            let tempo = &s.project.tempo;
+            let (_, start, beats) = tempo.bar_at(tempo.seconds_to_beat(s.playhead).floor() as i64);
+            (tempo.clone(), start, beats)
         };
-        let current = map.points().iter().rev().find(|p| p.beat <= beat).copied().unwrap_or(map.points()[0]);
+        let at = beat as f64;
+        let current = map.points().iter().rev().find(|p| p.beat <= at).copied().unwrap_or(map.points()[0]);
         let Some(v) = form(
-            "Tempo at playhead bar",
+            "Tempo and time signature at playhead bar",
             &[
                 Field::Slider { label: "BPM", min: 20.0, max: 300.0, step: 0.1, value: current.bpm },
                 Field::Choice {
@@ -799,21 +915,88 @@ impl App {
                     options: ["Hold (sudden)", "Ramp (gradual)"].map(String::from).to_vec(),
                     value: usize::from(current.ramp),
                 },
-                Field::Slider {
-                    label: "Beats per bar",
-                    min: 1.0,
-                    max: 12.0,
-                    step: 1.0,
-                    value: f64::from(map.beats_per_bar),
+                Field::Slider { label: "Beats per bar", min: 1.0, max: 12.0, step: 1.0, value: beats as f64 },
+                Field::Choice {
+                    label: "Audio",
+                    options: ["Stays where it is", "Stretches with the tempo"].map(String::from).to_vec(),
+                    value: 0,
                 },
             ],
         ) else {
             return;
         };
         self.state.borrow_mut().change(|p| {
-            p.tempo.beats_per_bar = v[2] as u32;
-            p.tempo.set(TempoPoint { beat, bpm: v[0], ramp: v[1] as usize == 1 });
+            let mut tempo = p.tempo.clone();
+            tempo.set_signature(u32::try_from(beat).unwrap_or(0), v[2] as u32);
+            tempo.set(TempoPoint { beat: at, bpm: v[0], ramp: v[1] as usize == 1 });
+            if v[3] as usize == 1 {
+                p.retime(tempo);
+            } else {
+                p.tempo = tempo;
+            }
         });
+    }
+
+    /// Tempo assignment: says which bar and beat the playhead is on.
+    fn assign_beat(&mut self) {
+        let (map, time) = {
+            let s = self.state.borrow();
+            (s.project.tempo.clone(), s.playhead)
+        };
+        let nearest = map.seconds_to_beat(time).round().max(1.0) as i64;
+        let (bar, start, _) = map.bar_at(nearest);
+        let Some(v) = form(
+            "The playhead is on",
+            &[
+                Field::Slider { label: "Bar", min: 1.0, max: 999.0, step: 1.0, value: (bar + 1) as f64 },
+                Field::Slider {
+                    label: "Beat",
+                    min: 1.0,
+                    max: 12.0,
+                    step: 1.0,
+                    value: (nearest - start + 1) as f64,
+                },
+            ],
+        ) else {
+            return;
+        };
+        let beat = map.beat_of_bar(v[0] as i64 - 1) + v[1] as i64 - 1;
+        let mut tempo = map;
+        match tempo.assign(beat as f64, time) {
+            Ok(bpm) => {
+                self.state.borrow_mut().change(|p| p.tempo = tempo);
+                self.status(&format!("Tempo set to {bpm:.2} BPM; the audio has not moved"));
+            }
+            Err(e) => alert(&format!("Cannot assign that beat: {e}.")),
+        }
+    }
+
+    /// Stretches the active track from its own tempo to the song's.
+    fn auto_stretch(&mut self) {
+        let Some((index, found, song)) = ({
+            let s = self.state.borrow();
+            let song = s.project.tempo.points()[0].bpm;
+            s.project.tracks.get(s.active).map(|t| (s.active, analysis::detect_tempo(&t.audio), song))
+        }) else {
+            return;
+        };
+        let title = match found {
+            Some(_) => format!("Fit this track to {song:.1} BPM"),
+            None => format!("No tempo found - enter it ({song:.1} BPM song)"),
+        };
+        let Some(v) = form(
+            &title,
+            &[Field::Slider {
+                label: "Track tempo (BPM)",
+                min: 20.0,
+                max: 300.0,
+                step: 0.1,
+                value: found.unwrap_or(song),
+            }],
+        ) else {
+            return;
+        };
+        self.state.borrow_mut().change(|p| p.stretch_track(index, v[0]));
     }
 
     fn detect_tempo(&mut self) {
@@ -823,7 +1006,8 @@ impl App {
         };
         match found {
             Some(bpm) => {
-                self.state.borrow_mut().change(|p| p.tempo = music::TempoMap::constant(bpm));
+                // v1.3.0: keeps time signatures and the position of bar 1.
+                self.state.borrow_mut().change(|p| p.tempo.set_single(bpm));
                 self.status(&format!("Detected tempo: {bpm} BPM"));
             }
             None => alert("Could not find a tempo in the active track (needs 3 s of rhythmic audio)."),
@@ -992,10 +1176,22 @@ impl App {
         }
     }
 
+    fn search_commands(&mut self) {
+        let (list, messages): (Vec<_>, Vec<_>) = command_list().into_iter().unzip();
+        let run = commands::search(&list, &mut self.keys);
+        build_menu(&mut self.menu, self.send, &self.keys);
+        if let Some(i) = run {
+            self.send.send(messages[i]);
+        }
+    }
+
     fn handle(&mut self, msg: Msg) {
         // While a worker runs only passive messages are honoured.
         if self.busy
-            && !matches!(msg, Msg::Tick | Msg::Quit | Msg::Cancel | Msg::Refresh | Msg::Help | Msg::About)
+            && !matches!(
+                msg,
+                Msg::Tick | Msg::Quit | Msg::Cancel | Msg::Refresh | Msg::Help | Msg::About | Msg::Space
+            )
         {
             return;
         }
@@ -1096,8 +1292,13 @@ impl App {
             }
             Msg::SelectAll => {
                 let mut s = self.state.borrow_mut();
-                s.selection =
-                    s.project.tracks.iter().filter(|t| t.visible).flat_map(|t| t.notes.iter().map(|n| n.id)).collect();
+                s.selection = s
+                    .project
+                    .tracks
+                    .iter()
+                    .filter(|t| t.visible)
+                    .flat_map(|t| t.notes.iter().filter(|n| n.live()).map(|n| n.id))
+                    .collect();
             }
             Msg::Reset => {
                 let ids = self.state.borrow().targets();
@@ -1157,6 +1358,38 @@ impl App {
             Msg::SoundEditor => self.sound_editor(),
             Msg::TrackMenu(i) => self.track_menu(i),
             Msg::Play => self.play(),
+            Msg::Space => self.space(),
+            Msg::Copy => {
+                self.copy();
+            }
+            Msg::Cut => {
+                let ids = self.copy();
+                self.delete(&ids);
+            }
+            Msg::Paste => self.paste(),
+            Msg::Delete => {
+                let ids: Vec<u64> = self.state.borrow().selection.iter().copied().collect();
+                self.delete(&ids);
+            }
+            Msg::RestoreDeleted => {
+                let mut s = self.state.borrow_mut();
+                let track = s.active;
+                s.change(|p| p.restore_deleted(track));
+            }
+            Msg::CustomScale => {
+                let current = self.state.borrow().project.scale;
+                if let Some(scale) = commands::custom_scale(current) {
+                    self.state.borrow_mut().change(|p| p.scale = scale);
+                }
+            }
+            Msg::SetBarOne => {
+                let mut s = self.state.borrow_mut();
+                let at = s.playhead;
+                s.change(|p| p.tempo.set_offset(at));
+            }
+            Msg::AssignBeat => self.assign_beat(),
+            Msg::AutoStretch => self.auto_stretch(),
+            Msg::Shortcuts => self.search_commands(),
             Msg::Record => self.record(),
             Msg::AudioInput => self.audio_input(),
             Msg::Seek => {
@@ -1192,11 +1425,14 @@ impl App {
                     });
                 }
             }
-            Msg::Help => dialog::message_default(
-                "Space play/stop    Ctrl+Z / Ctrl+Y undo/redo\n1-9, 0 tools    arrows nudge (Shift = 10 cents)\n\
-                 Wheel scroll pitch    Shift+wheel scroll time\nCtrl+wheel zoom time    Alt+wheel zoom pitch\n\
-                 Alt while dragging bypasses snapping",
-            ),
+            Msg::Help => dialog::message_default(&format!(
+                "Space play/stop    Space twice: back to the first note\n\
+                 1-9, 0 tools    arrows nudge (Shift = 10 cents)\n\
+                 Wheel scroll pitch    Shift+wheel scroll time\n{c}+wheel zoom time    Alt+wheel zoom pitch\n\
+                 Alt while dragging bypasses snapping\n\
+                 Help > Commands and shortcuts searches and changes keys",
+                c = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" },
+            )),
             Msg::About => dialog::message_default(&format!(
                 "{APP_NAME} v{VERSION}\nNote-based pitch and time editor.\nRust + FLTK."
             )),
@@ -1224,10 +1460,8 @@ impl App {
                         // together instead of collapsing them onto one value.
                         let shown = ids.iter().min().and_then(|id| p.note(*id)).cloned();
                         let Some(shown) = shown else { return };
-                        let first_start = ids
-                            .iter()
-                            .filter_map(|id| p.note(*id))
-                            .fold(f64::MAX, |m, n| m.min(n.start));
+                        let first_start =
+                            ids.iter().filter_map(|id| p.note(*id)).fold(f64::MAX, |m, n| m.min(n.start));
                         let shift = (v - shown.start).max(-first_start);
                         let interval = f - shown.pitch;
                         p.edit(&ids, |n| match i {
@@ -1242,7 +1476,9 @@ impl App {
                             8 => n.fade_in = f,
                             9 => n.fade_out = f,
                             10 => n.sibilant_db = f,
-                            _ => n.attack = f / 100.0,
+                            11 => n.attack = f / 100.0,
+                            12 => n.level_glide = f / 1000.0,
+                            _ => n.formant_glide = f / 1000.0,
                         });
                     });
                 }
@@ -1252,66 +1488,73 @@ impl App {
     }
 }
 
-const MENU: [(&str, Msg); 33] = [
-    ("&File/&New", Msg::New),
-    ("&File/&Open project", Msg::Open),
-    ("&File/&Save", Msg::Save),
-    ("&File/Save &as", Msg::SaveAs),
-    ("&File/&Import audio", Msg::Import),
-    ("&File/&Export WAV", Msg::ExportWav),
-    ("&File/Export &MIDI", Msg::ExportMidi),
-    ("&File/&Quit", Msg::Quit),
-    ("&Edit/&Undo", Msg::Undo),
-    ("&Edit/&Redo", Msg::Redo),
-    ("&Edit/Select &all", Msg::SelectAll),
-    ("&Edit/Re&set notes to original", Msg::Reset),
-    ("&Edit/&Mute selection", Msg::Mute),
-    ("&Edit/S&plit at playhead", Msg::Split),
-    ("&Edit/&Glue to next note", Msg::Merge),
-    ("&Macros/Correct &Pitch", Msg::CorrectPitch),
-    ("&Macros/&Quantize Time", Msg::Quantize),
-    ("&Macros/&Leveling", Msg::Level),
-    ("&Song/&Key, scale and tuning", Msg::ScaleEditor),
-    ("&Song/&Detect key", Msg::DetectKey),
-    ("&Song/&Tempo editor", Msg::TempoEditor),
-    ("&Song/Detect t&empo", Msg::DetectTempo),
-    ("&Song/Detect &chords", Msg::DetectChords),
-    ("&Song/&Sound Editor", Msg::SoundEditor),
-    ("&Transport/&Play or stop", Msg::Play),
-    ("&Transport/&Record", Msg::Record),
-    ("&Transport/Audio &input...", Msg::AudioInput),
-    ("&Transport/&Loop", Msg::ToggleLoop),
-    ("&Transport/&Metronome", Msg::ToggleClick),
-    ("&View/&Fit", Msg::ZoomFit),
-    ("&Help/Load &demo", Msg::LoadDemo),
-    ("&Help/&Shortcuts", Msg::Help),
-    ("&Help/&About", Msg::About),
+/// Menu path, message and default key. "Ctrl" is Command on macOS.
+const MENU: [(&str, Msg, &str); 43] = [
+    ("&File/&New", Msg::New, "Ctrl+N"),
+    ("&File/&Open project", Msg::Open, "Ctrl+O"),
+    ("&File/&Save", Msg::Save, "Ctrl+S"),
+    ("&File/Save &as", Msg::SaveAs, "Ctrl+Shift+S"),
+    ("&File/&Import audio", Msg::Import, "Ctrl+I"),
+    ("&File/&Export WAV", Msg::ExportWav, "Ctrl+E"),
+    ("&File/Export &MIDI", Msg::ExportMidi, ""),
+    ("&File/&Quit", Msg::Quit, "Ctrl+Q"),
+    ("&Edit/&Undo", Msg::Undo, "Ctrl+Z"),
+    ("&Edit/&Redo", Msg::Redo, "Ctrl+Y"),
+    ("&Edit/Cu&t", Msg::Cut, "Ctrl+X"),
+    ("&Edit/&Copy", Msg::Copy, "Ctrl+C"),
+    ("&Edit/Paste at play&head", Msg::Paste, "Ctrl+V"),
+    ("&Edit/&Delete", Msg::Delete, "Delete"),
+    ("&Edit/Restore deleted &notes", Msg::RestoreDeleted, ""),
+    ("&Edit/Select &all", Msg::SelectAll, "Ctrl+A"),
+    ("&Edit/Re&set notes to original", Msg::Reset, ""),
+    ("&Edit/&Mute selection", Msg::Mute, "Ctrl+M"),
+    ("&Edit/S&plit at playhead", Msg::Split, "Ctrl+K"),
+    ("&Edit/&Glue to next note", Msg::Merge, "Ctrl+J"),
+    ("&Macros/Correct &Pitch", Msg::CorrectPitch, "Ctrl+1"),
+    ("&Macros/&Quantize Time", Msg::Quantize, "Ctrl+2"),
+    ("&Macros/&Leveling", Msg::Level, "Ctrl+3"),
+    ("&Song/&Key, scale and tuning", Msg::ScaleEditor, ""),
+    ("&Song/C&ustom scale", Msg::CustomScale, ""),
+    ("&Song/&Detect key", Msg::DetectKey, ""),
+    ("&Song/&Tempo and time signature", Msg::TempoEditor, ""),
+    ("&Song/Detect t&empo", Msg::DetectTempo, ""),
+    ("&Song/Set &bar 1 at playhead", Msg::SetBarOne, ""),
+    ("&Song/Assign beat at &playhead", Msg::AssignBeat, ""),
+    ("&Song/&Auto Stretch track to tempo", Msg::AutoStretch, ""),
+    ("&Song/Detect &chords", Msg::DetectChords, ""),
+    ("&Song/&Sound Editor", Msg::SoundEditor, ""),
+    ("&Transport/&Play or stop", Msg::Play, ""),
+    ("&Transport/&Record", Msg::Record, "Ctrl+R"),
+    ("&Transport/Audio &input...", Msg::AudioInput, ""),
+    ("&Transport/&Loop", Msg::ToggleLoop, "Ctrl+L"),
+    ("&Transport/&Metronome", Msg::ToggleClick, ""),
+    ("&View/&Fit", Msg::ZoomFit, "Ctrl+F"),
+    ("&Help/Load &demo", Msg::LoadDemo, ""),
+    ("&Help/&Commands and shortcuts", Msg::Shortcuts, "F1"),
+    ("&Help/&Keyboard and mouse", Msg::Help, ""),
+    ("&Help/&About", Msg::About, ""),
 ];
 
-fn shortcut(msg: Msg) -> Shortcut {
-    let ctrl = |c: char| Shortcut::Ctrl | c;
-    match msg {
-        Msg::New => ctrl('n'),
-        Msg::Open => ctrl('o'),
-        Msg::Save => ctrl('s'),
-        Msg::SaveAs => Shortcut::Ctrl | Shortcut::Shift | 's',
-        Msg::Import => ctrl('i'),
-        Msg::ExportWav => ctrl('e'),
-        Msg::Quit => ctrl('q'),
-        Msg::Undo => ctrl('z'),
-        Msg::Redo => ctrl('y'),
-        Msg::SelectAll => ctrl('a'),
-        Msg::Mute => ctrl('m'),
-        Msg::Split => ctrl('k'),
-        Msg::Merge => ctrl('j'),
-        Msg::CorrectPitch => ctrl('1'),
-        Msg::Quantize => ctrl('2'),
-        Msg::Level => ctrl('3'),
-        Msg::ZoomFit => ctrl('f'),
-        Msg::Record => ctrl('r'),
-        Msg::ToggleLoop => ctrl('l'),
-        _ => Shortcut::None,
+/// Every command: the menus, then the editing tools.
+fn command_list() -> Vec<(commands::Command, Msg)> {
+    let menus = MENU.iter().map(|(path, msg, default)| (path.replace('&', ""), *msg, *default));
+    let tools = Tool::ALL.iter().map(|t| (format!("Tools/{}", t.label()), Msg::SetTool(*t), ""));
+    menus.chain(tools).map(|(name, msg, default)| (commands::Command { name, default }, msg)).collect()
+}
+
+fn build_menu(bar: &mut menu::MenuBar, send: app::Sender<Msg>, keys: &melotune::shortcuts::Overrides) {
+    bar.clear();
+    let tools = Tool::ALL.iter().map(|t| (format!("T&ools/{}", t.label()), Msg::SetTool(*t), ""));
+    let menus = MENU.iter().map(|(path, msg, default)| (path.to_string(), *msg, *default));
+    // The Tools menu sits before View and Help.
+    let split = MENU.iter().position(|m| m.0.starts_with("&View")).unwrap_or(MENU.len());
+    let mut items: Vec<(String, Msg, &str)> = menus.collect();
+    items.splice(split..split, tools);
+    for (path, msg, default) in items {
+        let key = keys.binding(&path.replace('&', ""), default);
+        bar.add_emit(&path, commands::to_fltk(key), menu::MenuFlag::Normal, send, msg);
     }
+    bar.redraw();
 }
 
 pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
@@ -1330,9 +1573,9 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
     column.set_pad(2);
 
     let mut bar = menu::MenuBar::default();
-    for (path, msg) in MENU {
-        bar.add_emit(path, shortcut(msg), menu::MenuFlag::Normal, send, msg);
-    }
+    let keys = commands::load();
+    build_menu(&mut bar, send, &keys);
+    bar.clear_visible_focus();
     column.fixed(&bar, 25);
 
     let mut toolbar = group::Flex::default().row();
@@ -1348,9 +1591,16 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
         b.set_value(tool == Tool::Main);
         b.clear_visible_focus();
         b.emit(send, Msg::SetTool(tool));
-        toolbar.fixed(&b, 52);
+        toolbar.fixed(&b, 66);
         tools.push(b);
     }
+    frame::Frame::default();
+    toolbar.end();
+    column.fixed(&toolbar, 28);
+
+    // v1.3.0: snapping and transport have their own row.
+    let mut toolbar = group::Flex::default().row();
+    toolbar.set_pad(2);
     let mut snap_label = frame::Frame::default().with_label("Pitch snap");
     snap_label.set_label_size(11);
     toolbar.fixed(&snap_label, 60);
@@ -1460,7 +1710,7 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
     column.fixed(&footer, 20);
     column.end();
     win.resizable(&column);
-    win.size_range(1180, 560, 0, 0);
+    win.size_range(1100, 640, 0, 0);
     win.end();
 
     editor::attach_editor(&mut editor_widget, state.clone(), send);
@@ -1475,11 +1725,12 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
     win.handle(move |_, ev| {
         if ev == fltk::enums::Event::Shortcut || ev == fltk::enums::Event::KeyDown {
             if app::event_key() == fltk::enums::Key::from_char(' ') {
-                send.send(Msg::Play);
+                send.send(Msg::Space);
                 return true;
             }
             let digit = app::event_text().chars().next().and_then(|c| c.to_digit(10));
-            if let Some(d) = digit.filter(|_| !app::event_state().contains(Shortcut::Ctrl)) {
+            let modified = app::event_state().intersects(Shortcut::Ctrl | Shortcut::Command | Shortcut::Alt);
+            if let Some(d) = digit.filter(|_| !modified) {
                 let i = if d == 0 { 9 } else { d as usize - 1 };
                 send.send(Msg::SetTool(Tool::ALL[i]));
                 return true;
@@ -1520,6 +1771,11 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
         cancel,
         footer,
         autosave: autosave::Keeper::new(),
+        menu: bar,
+        keys,
+        clipboard: Clipboard::default(),
+        last_space: None,
+        rendering: false,
     };
     main.fit();
     main.refresh();

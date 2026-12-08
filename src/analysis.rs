@@ -627,18 +627,20 @@ pub fn detect_tempo(audio: &Audio) -> Option<f64> {
 
 /// Fills the chord track bar by bar from the notes of all pitched tracks.
 pub fn detect_chords(project: &Project) -> Vec<Chord> {
-    let bar = f64::from(project.tempo.beats_per_bar.max(1));
     let total = project.duration();
     let mut out: Vec<Chord> = Vec::new();
-    for i in 0..2000u32 {
-        let from = project.tempo.beat_to_seconds(f64::from(i) * bar);
-        let to = project.tempo.beat_to_seconds(f64::from(i + 1) * bar);
+    let mut beat = 0i64;
+    for _ in 0..2000u32 {
+        let next = project.tempo.next_bar(beat);
+        let from = project.tempo.beat_to_seconds(beat as f64);
+        let to = project.tempo.beat_to_seconds(next as f64);
+        beat = next;
         if from >= total {
             break;
         }
         let mut chroma = [0.0f32; 12];
         for t in project.tracks.iter().filter(|t| t.algorithm.is_pitched()) {
-            for n in t.notes.iter().filter(|n| !n.muted) {
+            for n in t.notes.iter().filter(|n| !n.muted && n.live()) {
                 let overlap = (n.end().min(to) - n.start.max(from)).max(0.0) as f32;
                 chroma[(n.pitch.round() as i32).rem_euclid(12) as usize] += overlap * n.rms;
             }

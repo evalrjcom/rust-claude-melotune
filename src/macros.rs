@@ -68,7 +68,7 @@ pub fn quantize_time(
 ) {
     let refs: Vec<f64> = reference
         .and_then(|i| project.tracks.get(i))
-        .map(|t| t.notes.iter().map(|n| n.start).collect())
+        .map(|t| t.notes.iter().filter(|n| n.live()).map(|n| n.start).collect())
         .unwrap_or_default();
     let tempo = project.tempo.clone();
     let amount = f64::from(unit(amount));

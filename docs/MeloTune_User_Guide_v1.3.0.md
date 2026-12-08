@@ -1,4 +1,4 @@
-# MeloTune User Guide v1.2.3
+# MeloTune User Guide v1.3.0
 
 ## Quick start
 
@@ -22,7 +22,7 @@ Your source files are never modified. All edits are non-destructive.
 
 Right-click a track to change it. This re-detects notes and drops that track's note edits.
 
-## Tools (keys 1-9 and 0; Attack and Split by button)
+## Tools (keys 1-9 and 0 pick the first ten)
 
 | Tool | Action |
 | --- | --- |
@@ -38,9 +38,13 @@ Right-click a track to change it. This re-detects notes and drops that track's n
 | Sibilant | Reduce or boost "s" sounds |
 | Attack | Harder or softer note onset |
 | Split | Click to cut; double-click to glue to the next note |
+| Handles | Drag inside a note: one side stretches, the other squeezes. Double-click a handle removes it |
+| Vol glide | Drag right: the level arrives gradually from the previous note's |
+| Fmt glide | Drag right: the formant arrives gradually from the previous note's |
+| Magnify | Drag a box to zoom into it. Click: in. Alt-click: out. Double-click: fit |
 
-Formant, vibrato and drift need the Melodic or Polyphonic algorithm; glide needs
-Melodic. On Polyphonic tracks, glue only rejoins notes that you split.
+Formant, vibrato and drift need the Melodic or Polyphonic algorithm; glide, vol glide
+and fmt glide need Melodic. A glide needs a note that ends just before. On Polyphonic tracks, glue only rejoins notes that you split.
 
 The panel on the right edits the same values numerically. Press **Enter** or click
 elsewhere to apply. With several notes selected, **Pitch** and **Start** move them
@@ -51,6 +55,14 @@ together and keep their spacing; the other boxes set every note to the typed val
 Click a note, Ctrl/Shift-click to add, or drag a box. A box reaches across every
 visible track. Macros act on the selection, or on the whole active track if nothing
 is selected.
+
+## Copy, paste and delete
+
+- **Ctrl+C / Ctrl+X** copy or cut the selected notes. **Ctrl+V** pastes at the playhead
+  (on the grid when *Time snap* is on), each note into the track it came from.
+- A pasted note plays **on top of** whatever is already there.
+- **Delete** silences a note. **Edit > Restore deleted notes** brings back all deleted
+  notes of the active track.
 
 ## Macros
 
@@ -65,13 +77,23 @@ is selected.
 - **Chord track:** click the gold lane to add, change or remove a chord, or use
   **Song > Detect chords**. Set *Pitch snap* to *Chord Grid* to snap to chord tones.
 - **Key, scale and tuning:** equal, just, Pythagorean or meantone; A4 from 415 to 466 Hz.
-- **Tempo:** the editor sets a sudden or gradual change at the playhead's bar. It moves
-  the grid and MIDI timing, not the audio.
+- **Custom scale:** tick the notes that belong and give each an offset of up to 100 cents.
+  It starts from the scale in use. The project keeps one custom scale; pick *Custom* to use it.
+- **Tempo and time signature:** sets tempo (sudden or gradual) and beats per bar from the
+  playhead's bar. *Audio: Stays where it is* moves only the grid and MIDI timing;
+  *Stretches with the tempo* moves and stretches the notes with it.
+- **Set bar 1 at playhead:** lines the grid up with the music without moving the audio.
+- **Assign beat at playhead:** say which bar and beat you are hearing; the tempo leading
+  to it is worked out. Repeat later in the song to follow a free performance.
+- **Auto Stretch track to tempo:** fits the active track, recorded at another tempo, to
+  the song's. It assumes the track's first beat is at its start, and replaces any timing
+  edits on that track.
 - **Sound Editor:** harmonic levels 1-16 and a tilt control for the active track.
 
 ## Transport and files
 
 - Click the ruler to place the playhead; drag it to set a loop range; **Ctrl+L** loops.
+- **Space** plays and stops. Press it **twice quickly** to stop and return to the first note.
 - **Record (Ctrl+R)** adds a new track (10 minute limit); see *Recording* below.
 - Projects (`.mtp`) store edits and refer to your WAV files. Keep them together.
   Recordings are written beside the project when you save, and so is a copy of any
@@ -121,9 +143,18 @@ stored in your own user folder. It is a safety net, not a substitute for saving.
 
 ## Shortcuts
 
+**F1** (**Help > Commands and shortcuts**) lists every command. Type to search, then
+**Run**, **Set key**, **Clear key** or **Reset all**. A key given to one command is taken
+from the one that had it. Space, arrows, Esc and plain digits are fixed. On macOS, read
+**Ctrl** as **Command**; F1 may need the Fn key.
+
+Defaults:
+
 | Keys | Action |
 | --- | --- |
-| Space | Play / stop |
+| Space | Play / stop; twice: back to the first note |
+| F1 | Commands and shortcuts |
+| Ctrl+C / X / V, Delete | Copy / cut / paste / delete notes |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Ctrl+N / O / S / Shift+S | New / open / save / save as |
 | Ctrl+I / E / Q | Import / export WAV / quit |

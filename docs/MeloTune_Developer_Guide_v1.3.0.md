@@ -1,10 +1,10 @@
-# MeloTune Developer Guide v1.2.3
+# MeloTune Developer Guide v1.3.0
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `src/melotune_v1.2.3.rs` | Binary entry point and CLI |
+| `src/melotune_v1.3.0.rs` | Binary entry point and CLI |
 | `src/lib.rs` | Headless core |
 | `src/analysis.rs` | YIN, segmentation, onsets, multi-pitch separation, tempo, chords |
 | `src/render.rs` | PSOLA / WSOLA resynthesis, Sound Editor filter, mix |
@@ -15,7 +15,8 @@
 | `src/recovery.rs`, `src/ui/autosave.rs` | Recovery folders; when to autosave and restore |
 | `src/input.rs` | Channel picking, meter, take checks, saved input, device names |
 | `src/ui/audio.rs`, `src/ui/input_ui.rs` | cpal streams; Audio input window and meter |
-| `src/music.rs` | Scales, tunings, chords, tempo map |
+| `src/music.rs` | Scales, tunings, chords, tempo and signature map |
+| `src/shortcuts.rs`, `src/ui/commands.rs` | Key bindings and `shortcuts.cfg`; command list and custom scale windows |
 | `src/macros.rs`, `midi.rs`, `wav.rs`, `project.rs`, `demo.rs` | As named |
 | `src/ui.rs`, `src/ui/` | FLTK window, editor widget, dialogs, cpal audio |
 
@@ -36,6 +37,25 @@ Dependencies are only `fltk` and `cpal`.
 - Autosave writes a clone of the project and only inside its own private folder.
 - File writes go through `project::atomic_write`.
 - Untrusted input (WAV, `.mtp`) is size-limited, range-checked and finite-checked.
+
+## Notes, copies and time (v1.3.0)
+
+- Original notes partition their source, and the audio between them follows them. So a
+  deleted original stays as a silent note (`deleted`), and a copy (`pasted`) is left out
+  of that tiling and added on top.
+- `Note::handles` is a rising piecewise-linear map between source and note position
+  (`src_fraction` / `out_fraction`). A handle that has not moved changes nothing.
+- `TempoMap` holds tempo points, signature changes and the time of beat 0.
+  `Project::retime` keeps musical positions; assigning `Project::tempo` leaves audio put.
+- New `.mtp` lines (`handles`, `glides`, `flags`, `custom`, `signature`, `offset`) are
+  written only when used.
+- `shortcuts.cfg` sits in `recovery::data_dir()`; unreadable entries are ignored.
+
+## macOS
+
+CI builds both Apple targets, joins them with `lipo`, signs ad hoc and zips
+`MeloTune.app` (`tools/package_macos.sh`). It runs the tests and checks that the demo
+window stays open for 20 s. Not notarised.
 
 ## Threads
 

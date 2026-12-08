@@ -270,25 +270,22 @@ impl Prepared {
 fn psola(
     src: &Source,
     prepared: &Prepared,
-    start: usize,
-    src_len: usize,
+    time: &TimeMap,
     out_start: usize,
-    out_len: usize,
     pre: usize,
     post: usize,
     rate: u32,
-    formant: f32,
+    formant: impl Fn(f64) -> f32,
     sib_gain: f32,
     lattice: &[f64],
     shift: impl Fn(f64, f64) -> f32,
 ) -> (Vec<f32>, Vec<f64>) {
+    let out_len = time.out_len;
     let total = pre + out_len + post;
     let mut out = vec![0.0f32; total];
     let mut weight = vec![0.0f32; total];
     let mut grains = Vec::new();
-    let speed = src_len.max(1) as f64 / out_len.max(1) as f64;
     let unvoiced = (rate as usize / 200).max(16);
-    let formant_ratio = f64::from(2f32.powf(formant / 12.0));
     let mut seed = 0x2545_F491u32;
     // Begin early enough that the first output sample is fully covered.
     let lead = -((pre + rate as usize / 25) as f64);
@@ -298,7 +295,7 @@ fn psola(
     // Grains only move forward: lining one up may not step back past the last.
     let mut floor = f64::NEG_INFINITY;
     while u < (out_len + post) as f64 {
-        let mut s = start as f64 + u * speed;
+        let mut s = time.source(u);
         let hz = prepared.f0.get(src.frame(s)).copied().unwrap_or(0.0);
         let mark = if hz > 0.0 { prepared.nearest(s) } else { None };
         let fallback = f64::from(rate) / f64::from(hz.max(1.0));
@@ -308,20 +305,21 @@ fn psola(
             if !in_phase {
                 // Entering a voiced stretch: line the grain up with the source,
                 // so it joins the untouched audio before it.
-                u = ((m - start as f64) / speed).max(floor);
+                u = time.output(m).max(floor);
                 s = m;
                 in_phase = true;
             }
             let period = prepared.period(i, fallback);
             let ratio = f64::from(2f32.powf(shift(s, u).clamp(-24.0, 24.0) / 12.0));
-            (m, period, period / ratio, formant_ratio, 1.0)
+            let colour = f64::from(2f32.powf(formant(u) / 12.0));
+            (m, period, period / ratio, colour, 1.0)
         } else {
             in_phase = false;
             // Noise keeps its pitch; jitter avoids buzz when stretched.
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
-            let jitter = if (speed - 1.0).abs() > 0.02 {
+            let jitter = if time.stretched() {
                 f64::from(seed % (unvoiced as u32)) - unvoiced as f64 / 2.0
             } else {
                 0.0
@@ -349,6 +347,46 @@ fn psola(
         *o /= w.max(1.0);
     }
     (out, grains)
+}
+
+/// Where each output sample of a note comes from, time handles included.
+struct TimeMap<'a> {
+    note: &'a Note,
+    from: usize,
+    src_len: usize,
+    out_len: usize,
+}
+
+impl TimeMap<'_> {
+    /// Source position for output sample `u` of the note.
+    fn source(&self, u: f64) -> f64 {
+        let out = u / self.out_len.max(1) as f64;
+        self.from as f64 + self.note.src_fraction(out) * self.src_len.max(1) as f64
+    }
+
+    /// Inverse of `source`.
+    fn output(&self, s: f64) -> f64 {
+        let src = (s - self.from as f64) / self.src_len.max(1) as f64;
+        self.note.out_fraction(src) * self.out_len.max(1) as f64
+    }
+
+    fn stretched(&self) -> bool {
+        self.note.warped() || (self.src_len as f64 / self.out_len.max(1) as f64 - 1.0).abs() > 0.02
+    }
+
+    /// WSOLA of the note, `pre`/`post` margin samples either side, to a length
+    /// `scale` times the output (for pitch shifting by resampling).
+    fn warp(&self, audio: &[f32], pre: usize, post: usize, scale: f64, rate: u32) -> Vec<f32> {
+        let seg = &audio[self.from - pre..self.from + self.src_len + post];
+        let want = (((self.out_len + pre + post) as f64 * scale) as usize).max(1);
+        if !self.note.warped() {
+            return dsp::wsola(seg, want, rate);
+        }
+        dsp::wsola_map(seg, want, rate, |pos| {
+            let u = pos as f64 / scale - pre as f64;
+            (self.source(u) - (self.from - pre) as f64).max(0.0) as usize
+        })
+    }
 }
 
 /// A rendered piece placed on the output timeline.
@@ -447,8 +485,12 @@ fn note_clip(
     let from = note.src_start.saturating_sub(offset).min(audio.len());
     let to = note.src_end.saturating_sub(offset).clamp(from, audio.len());
     let start = (note.start * sr).round().max(0.0) as usize;
-    let out_len =
-        if note.timing_edited(rate) { (note.length * sr).round().max(1.0) as usize } else { to - from };
+    let out_len = if note.timing_edited(rate) || note.pasted {
+        (note.length * sr).round().max(1.0) as usize
+    } else {
+        to - from
+    };
+    let time = TimeMap { note, from, src_len: to - from, out_len };
     let src = Source { audio, f0, sibilant, hop: a.hop.max(1) };
     let m = margins.clamped(from, start, audio.len() - to);
     let (pre, post) = (m.pre, m.post);
@@ -456,8 +498,18 @@ fn note_clip(
         |data: Vec<f32>| Clip { start: start as isize, pre, data, ramp_in: m.ramp_in, ramp_out: m.ramp_out };
     let periodic = matches!(track.algorithm, Algorithm::Melodic | Algorithm::Polyphonic);
     let sib_gain = db(note.sibilant_db);
+    // Pitch, level and formant arrive from a note that ends right before.
+    let prev = prev.filter(|p| note.start - p.end() < 0.1);
+    // Smooth 0..1 over the first `seconds` of the note.
+    let arrive = move |u: f64, seconds: f32| {
+        let t = if seconds > 0.0 { (u / (f64::from(seconds) * sr)).clamp(0.0, 1.0) as f32 } else { 1.0 };
+        t * t * (3.0 - 2.0 * t)
+    };
 
-    let mut clip = if periodic && note.pitch_edited() {
+    // v1.3.0: a deleted note is silence where it used to sound.
+    let mut clip = if note.deleted {
+        clip_of(vec![0.0; out_len + pre + post])
+    } else if periodic && note.pitch_edited() {
         let prepared = prepared.get_or_insert_with(|| Prepared::new(audio, f0, src.hop, rate));
         let curve = target_curve(a, note, rate, a4);
         // The same curve as analysed, so the difference is the wanted change.
@@ -465,7 +517,9 @@ fn note_clip(
         let heard = target_curve(a, &heard, rate, a4);
         let first = from / src.hop;
         let glide = f64::from(note.transition) * sr;
-        let from_pitch = prev.filter(|p| note.start - p.end() < 0.1).map(|p| p.pitch);
+        let from_pitch = prev.map(|p| p.pitch);
+        let from_formant = prev.map_or(note.formant, |p| p.formant);
+        let formant = |u: f64| from_formant + (note.formant - from_formant) * arrive(u, note.formant_glide);
         let shift = |s: f64, u: f64| {
             let i = ((s / src.hop as f64).round().max(0.0) as usize).saturating_sub(first);
             let i = i.min(curve.len().saturating_sub(1));
@@ -478,34 +532,20 @@ fn note_clip(
             }
             p - heard.get(i).copied().unwrap_or(note.pitch_orig)
         };
-        let (mut data, grains) = psola(
-            &src,
-            prepared,
-            from,
-            to - from,
-            start,
-            out_len,
-            pre,
-            post,
-            rate,
-            note.formant,
-            sib_gain,
-            lattice,
-            shift,
-        );
+        let (mut data, grains) =
+            psola(&src, prepared, &time, start, pre, post, rate, formant, sib_gain, lattice, shift);
         *lattice = grains;
         // Overlapping grains partly cancel on large shifts; restore the note's level.
         let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt();
         // v1.0.1: sibilants are left out of the measurement instead of disabling
         // the makeup, so de-essing a shifted note no longer changes its level.
-        let speed = (to - from) as f64 / out_len.max(1) as f64;
         let tonal = |x: &[f32], at: &dyn Fn(usize) -> f64| {
             let v: Vec<f32> =
                 x.iter().enumerate().filter(|(i, _)| !src.is_sibilant(at(*i))).map(|(_, v)| *v).collect();
             rms(&v)
         };
         let want = tonal(&audio[from..to], &|i| (from + i) as f64);
-        let got = tonal(&data[pre..pre + out_len], &|i| from as f64 + i as f64 * speed);
+        let got = tonal(&data[pre..pre + out_len], &|i| time.source(i as f64));
         if got > 1e-6 {
             let makeup = (want / got).clamp(0.5, 2.0);
             data.iter_mut().for_each(|v| *v *= makeup);
@@ -515,16 +555,18 @@ fn note_clip(
         // Stretch by the pitch ratio, then resample back to the wanted length.
         let ratio = f64::from(2f32.powf((note.pitch - note.pitch_orig) / 12.0));
         let want = out_len + pre + post;
-        let seg = &audio[from - pre..to + post];
-        let stretched = dsp::wsola(seg, ((want as f64 * ratio) as usize).max(1), rate);
+        let stretched = time.warp(audio, pre, post, ratio, rate);
         let data = (0..want).map(|i| dsp::sample_at(&stretched, i as f64 * ratio)).collect();
         clip_of(data)
     } else {
-        let mut c = plain_clip(audio, from, to, start, out_len, m, rate);
+        let mut c = if !note.warped() {
+            plain_clip(audio, from, to, start, out_len, m, rate)
+        } else {
+            clip_of(time.warp(audio, pre, post, 1.0, rate))
+        };
         if note.sibilant_db.abs() > 1e-4 {
-            let speed = (to - from) as f64 / out_len.max(1) as f64;
             for (i, v) in c.data.iter_mut().enumerate() {
-                if src.is_sibilant(from as f64 + (i as f64 - c.pre as f64) * speed) {
+                if src.is_sibilant(time.source(i as f64 - c.pre as f64)) {
                     *v *= sib_gain;
                 }
             }
@@ -533,12 +575,17 @@ fn note_clip(
     };
 
     let gain = if note.muted { 0.0 } else { db(note.gain_db) };
+    let from_db = prev.map_or(note.gain_db, |p| p.gain_db);
     let fade_in = f64::from(note.fade_in) * sr;
     let fade_out = f64::from(note.fade_out) * sr;
     let attack_tau = sr * 0.02;
     for (i, v) in clip.data.iter_mut().enumerate() {
         let u = i as f64 - clip.pre as f64;
-        let mut g = f64::from(gain);
+        let mut g = if !note.muted && note.level_glide > 0.0 {
+            f64::from(db(from_db + (note.gain_db - from_db) * arrive(u, note.level_glide)))
+        } else {
+            f64::from(gain)
+        };
         if fade_in > 0.0 {
             g *= (u / fade_in).clamp(0.0, 1.0);
         }
@@ -568,7 +615,7 @@ fn apply_sound(track: &Track, out: Vec<f32>, rate: u32, a4: f32) -> Vec<f32> {
             let low = track
                 .notes
                 .iter()
-                .filter(|n| !n.muted && t >= n.start && t < n.end())
+                .filter(|n| !n.muted && n.live() && t >= n.start && t < n.end())
                 .map(|n| n.pitch)
                 .fold(f32::MAX, f32::min);
             cached = (center, if low < f32::MAX { music::midi_to_hz(low, a4) } else { 0.0 });
@@ -603,7 +650,9 @@ fn render_track_with(track: &Track, rate: u32, a4: f32, monitor: &Monitor) -> Op
     let mut out = vec![0.0f32; len];
     let poly = track.algorithm == Algorithm::Polyphonic;
 
-    let mut order: Vec<&Note> = track.notes.iter().collect();
+    // v1.3.0: pasted copies are not part of the source's order; they are mixed
+    // in afterwards.
+    let mut order: Vec<&Note> = track.notes.iter().filter(|n| !n.pasted).collect();
     order.sort_by_key(|n| (n.voice, n.src_start));
 
     if poly {
@@ -694,11 +743,22 @@ fn render_track_with(track: &Track, rate: u32, a4: f32, monitor: &Monitor) -> Op
                 return None;
             }
             monitor.advance(1);
-            let prev = i.checked_sub(1).map(|j| order[j]);
+            let prev = i.checked_sub(1).map(|j| order[j]).filter(|p| p.live());
             let margins = Margins::crossfade(before[i], after[i]);
             let clip = note_clip(track, n, prev, rate, a4, margins, &mut prepared, &mut lattice);
             place(&mut out, &clip);
         }
+    }
+    let ramp = rate as usize / 100;
+    let mut sources: std::collections::HashMap<Option<usize>, Option<Prepared>> = Default::default();
+    for n in track.notes.iter().filter(|n| n.pasted) {
+        if monitor.cancelled() {
+            return None;
+        }
+        monitor.advance(1);
+        let margins = Margins::crossfade(ramp, ramp);
+        let prepared = sources.entry(n.voice).or_default();
+        place(&mut out, &note_clip(track, n, None, rate, a4, margins, prepared, &mut Vec::new()));
     }
     Some(apply_sound(track, out, rate, a4))
 }
@@ -736,13 +796,12 @@ pub fn mix_with(project: &Project, monitor: &Monitor) -> Option<Vec<f32>> {
 /// Metronome click track aligned to the tempo map.
 pub fn click(project: &Project, buffer: &mut [f32]) {
     let sr = f64::from(project.sample_rate);
-    let bar = i64::from(project.tempo.beats_per_bar.max(1));
     for beat in 0i64.. {
         let at = (project.tempo.beat_to_seconds(beat as f64) * sr) as usize;
         if at >= buffer.len() {
             break;
         }
-        let hz = if beat % bar == 0 { 1760.0 } else { 880.0 };
+        let hz = if project.tempo.bar_at(beat).1 == beat { 1760.0 } else { 880.0 };
         for i in 0..(sr * 0.03) as usize {
             let Some(v) = buffer.get_mut(at + i) else { break };
             let env = (-(i as f64) / (sr * 0.006)).exp();

@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.3.0 - 2026-12-08
+
+### Added
+
+- **Handles** tool: stretch one part of a note and squeeze the rest.
+- Copy, cut, paste and delete notes; **Edit > Restore deleted notes**.
+- **Vol glide** and **Fmt glide**: level and formant arrive from the previous note.
+- **Song > Custom scale**: choose the notes and their tuning in cents.
+- Time signature changes at any bar.
+- **Set bar 1 at playhead**, **Assign beat at playhead**, **Auto Stretch track to
+  tempo**, and an option to stretch the audio when the tempo is edited.
+- **Help > Commands and shortcuts** (F1): search, run and rebind any command.
+- Press Space twice quickly to return to the first note.
+- **Magnify** tool.
+- macOS app (Apple silicon and Intel).
+
+### Changed
+
+- Tools have their own toolbar row, with a **Tools** menu.
+- **Detect tempo** keeps time signatures and the position of bar 1.
+- On macOS, Command takes the place of Ctrl.
+- Projects that use the new features cannot be opened by older versions.
+
 ## 1.2.3 - 2026-12-08
 
 ### Fixed

@@ -758,3 +758,252 @@ fn broken_low_notes_with_extreme_edits_render_finite_audio() {
         assert!(out.iter().all(|v| v.is_finite() && v.abs() < 2.0), "{pitch} {stretch}");
     }
 }
+
+// ---- v1.3.0 ----
+
+fn tone_project() -> Project {
+    project_with(twin_peak_tone(220.0), Algorithm::Melodic)
+}
+
+fn level_at(x: &[f32], seconds: f64) -> f32 {
+    let at = (seconds * f64::from(SR)) as usize;
+    (x[at..at + 2000].iter().map(|v| v * v).sum::<f32>() / 2000.0).sqrt()
+}
+
+#[test]
+fn time_handles_move_the_inside_of_a_note_only() {
+    // Quiet first half, loud second half.
+    let mut audio = twin_peak_tone(220.0);
+    let half = audio.samples.len() / 2;
+    audio.samples[..half].iter_mut().for_each(|v| *v *= 0.25);
+    for pitch in [0.0, 0.4] {
+        let mut p = project_with(audio.clone(), Algorithm::Melodic);
+        let note = p.tracks[0].notes.iter().max_by_key(|n| n.src_end - n.src_start).unwrap().clone();
+        let before = (note.start, note.length);
+        let middle = ((1.0 - note.start) / note.length) as f32;
+        p.edit(&[note.id], |n| {
+            n.pitch += pitch;
+            let i = n.add_handle(middle).expect("handle");
+            n.move_handle(i, middle * 0.5);
+        });
+        let n = p.note(note.id).unwrap();
+        assert_eq!((n.start, n.length), before);
+        let out = render::mix(&p);
+        // The loud part now starts around 0.5 s instead of 1.0 s.
+        let (early, late) = (level_at(&out, 0.25), level_at(&out, 0.75));
+        assert!(late > early * 2.5, "pitch {pitch}: {early} {late}");
+        assert!(out.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[test]
+fn handles_survive_splitting_and_gluing() {
+    let mut p = tone_project();
+    let id = p.tracks[0].notes[0].id;
+    p.edit(&[id], |n| {
+        let i = n.add_handle(0.5).unwrap();
+        n.move_handle(i, 0.3);
+    });
+    let n = p.note(id).unwrap().clone();
+    let heard = |n: &melotune::model::Note, t: f64| {
+        let src = n.src_fraction((t - n.start) / n.length);
+        n.src_start as f64 + src * (n.src_end - n.src_start) as f64
+    };
+    let at = n.start + n.length * 0.6;
+    let right = p.split_note(id, at).unwrap();
+    for k in [0.1, 0.29, 0.45, 0.8, 0.95] {
+        let t = n.start + n.length * k;
+        let part = if t < at { p.note(id) } else { p.note(right) }.unwrap();
+        assert!((heard(part, t) - heard(&n, t)).abs() < 3.0, "split at {k}");
+    }
+    assert!(p.merge_with_next(id));
+    let joined = p.note(id).unwrap();
+    for k in [0.1, 0.29, 0.45, 0.8, 0.95] {
+        let t = n.start + n.length * k;
+        assert!((heard(joined, t) - heard(&n, t)).abs() < 3.0, "glued at {k}");
+    }
+}
+
+#[test]
+fn copy_paste_adds_a_copy_and_delete_silences() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let original = p.tracks[0].audio.samples.clone();
+    let first = p.tracks[0].notes[0].id;
+    let clip = p.copy_notes(&[first]);
+    let new = p.paste(&clip, 2.2);
+    assert_eq!((clip.len(), new.len()), (1, 1));
+    let out = render::mix(&p);
+    assert!(level_at(&out, 2.4) > 0.05, "copy is heard");
+    // The source audio around the original is untouched.
+    assert!(max_difference(&out[..SR as usize], &original[..SR as usize]) < 1e-4);
+
+    p.delete_notes(&[first]);
+    let out = render::mix(&p);
+    assert!(level_at(&out, 0.3) < 1e-4, "deleted note is silent");
+    assert!(level_at(&out, 1.2) > 0.05, "its neighbour is not");
+    assert!(level_at(&out, 2.4) > 0.05);
+    p.delete_notes(&new);
+    assert!(p.note(new[0]).is_none(), "a deleted copy is gone");
+    p.restore_deleted(0);
+    assert_eq!(render::mix(&p), original);
+    assert_eq!(midi::encode(&p).len(), midi::encode(&project_with(two_notes(), Algorithm::Melodic)).len());
+}
+
+#[test]
+fn level_and_formant_arrive_from_the_previous_note() {
+    let mut p = tone_project();
+    let first = p.tracks[0].notes[0].clone();
+    let right = p.split_note(first.id, first.start + first.length * 0.5).unwrap();
+    p.edit(&[right], |n| n.gain_db = -20.0);
+    let sudden = render::mix(&p);
+    p.edit(&[right], |n| n.level_glide = 0.4);
+    let glided = render::mix(&p);
+    let start = p.note(right).unwrap().start;
+    assert!(level_at(&glided, start + 0.05) > level_at(&sudden, start + 0.05) * 3.0);
+    assert!((level_at(&glided, start + 0.6) / level_at(&sudden, start + 0.6) - 1.0).abs() < 0.05);
+
+    p.edit(&[first.id], |n| n.formant = 7.0);
+    let sudden = render::mix(&p);
+    p.edit(&[right], |n| n.formant_glide = 0.4);
+    let glided = render::mix(&p);
+    let at = (start * f64::from(SR)) as usize + 1500;
+    assert!(max_difference(&glided[at..at + 4000], &sudden[at..at + 4000]) > 0.01);
+}
+
+#[test]
+fn custom_scale_snaps_to_the_chosen_degrees() {
+    let mut s = music::Scale { kind: music::ScaleKind::Custom, root: 2, ..Default::default() };
+    s.degrees = 1 | 1 << 7;
+    s.offsets[7] = -14.0;
+    assert_eq!(s.snap(63.0), 62.0);
+    assert!((s.snap(68.0) - 68.86).abs() < 1e-4);
+    assert!(s.has(7) && !s.has(4));
+}
+
+#[test]
+fn time_signatures_change_mid_song() {
+    let mut m = music::TempoMap::constant(120.0);
+    m.set_signature(8, 3); // bars 1 and 2 in four, then three
+    m.set_signature(14, 5);
+    let bars: Vec<i64> = (0..6).map(|b| m.beat_of_bar(b)).collect();
+    assert_eq!(bars, [0, 4, 8, 11, 14, 19]);
+    assert_eq!(m.bar_at(12), (3, 11, 3));
+    // A change that changes nothing is not kept.
+    m.set_signature(11, 3);
+    assert_eq!(m.signatures(), [(0, 4), (8, 3), (14, 5)]);
+}
+
+#[test]
+fn tempo_assignment_and_auto_stretch() {
+    let mut m = music::TempoMap::constant(120.0);
+    m.set_offset(0.5);
+    assert!((m.beat_to_seconds(4.0) - 2.5).abs() < 1e-9);
+    assert!((m.seconds_to_beat(0.0) + 1.0).abs() < 1e-9);
+    let bpm = m.assign(8.0, 5.3).unwrap();
+    assert!((bpm - 100.0).abs() < 1e-9 && (m.beat_to_seconds(8.0) - 5.3).abs() < 1e-9);
+    assert!(m.assign(0.0, 1.0).is_err() && m.assign(8.0, 0.6).is_err());
+
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let was: Vec<(f64, f64)> = p.tracks[0].notes.iter().map(|n| (n.start, n.length)).collect();
+    p.retime(music::TempoMap::constant(60.0));
+    for (n, (start, length)) in p.tracks[0].notes.iter().zip(was) {
+        assert!((n.start - start * 2.0).abs() < 1e-9 && (n.length - length * 2.0).abs() < 1e-9);
+    }
+    assert!(level_at(&render::mix(&p), 2.2) > 0.05, "audio followed the tempo");
+}
+
+#[test]
+fn new_settings_are_saved_and_loaded() {
+    let dir = temp("v130");
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let (a, b) = (p.tracks[0].notes[0].id, p.tracks[0].notes[1].id);
+    p.scale = music::Scale { kind: music::ScaleKind::Custom, degrees: 0x5, ..Default::default() };
+    p.scale.offsets[2] = 12.5;
+    p.tempo.set_signature(8, 7);
+    p.tempo.set_offset(0.25);
+    p.edit(&[a], |n| {
+        let i = n.add_handle(0.5).unwrap();
+        n.move_handle(i, 0.7);
+        n.level_glide = 0.1;
+        n.formant_glide = 0.2;
+    });
+    let copy = p.copy_notes(&[a]);
+    p.paste(&copy, 2.5);
+    p.delete_notes(&[b]);
+    let path = dir.join("all.mtp");
+    project::save(&mut p, &path).unwrap();
+    let q = project::load(&path).unwrap();
+    assert_eq!(q.tracks[0].notes, p.tracks[0].notes);
+    assert_eq!((q.scale, &q.tempo), (p.scale, &p.tempo));
+    p.scale.kind = music::ScaleKind::Major;
+    project::save(&mut p, &dir.join("preset.mtp")).unwrap();
+    assert_eq!(project::load(&dir.join("preset.mtp")).unwrap().scale, p.scale);
+    assert_eq!(render::mix(&q).len(), render::mix(&p).len());
+    // Hostile handle lines are refused or cleaned.
+    let text = std::fs::read_to_string(&path).unwrap();
+    for bad in ["handles 0.5", "handles nan x", &format!("handles{}", " 0.5 0.5".repeat(40))] {
+        let at = text.find("handles").unwrap();
+        let end = at + text[at..].find('\n').unwrap();
+        std::fs::write(&path, format!("{}{bad}{}", &text[..at], &text[end..])).unwrap();
+        assert!(project::load(&path).is_err(), "{bad}");
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn shortcuts_parse_save_and_stay_unique() {
+    use melotune::shortcuts::{Binding, Overrides};
+    for text in ["Ctrl+S", "Ctrl+Shift+Alt+F12", "Delete", "Ctrl+1", "K", "Ctrl++"] {
+        assert_eq!(Binding::parse(text).expect(text).to_string(), text);
+    }
+    for text in ["", "Space", "Escape", "5", "F13", "Ctrl+", "Hyper+A", "Enter", "Up"] {
+        assert!(Binding::parse(text).is_none(), "{text}");
+    }
+    let all = [("save", "Ctrl+S"), ("split", "Ctrl+K")];
+    let mut o = Overrides::default();
+    o.assign("split", Binding::parse("Ctrl+S"), &all);
+    assert_eq!(o.binding("save", "Ctrl+S"), None);
+    assert_eq!(o.binding("split", "Ctrl+K"), Binding::parse("Ctrl+S"));
+    assert_eq!(Overrides::decode(&o.encode()), o);
+    assert_eq!(Overrides::decode("junk\nsave=Banana\n=").binding("save", "Ctrl+S"), Binding::parse("Ctrl+S"));
+}
+
+#[test]
+fn an_unmoved_handle_changes_nothing() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let original = p.tracks[0].audio.samples.clone();
+    let id = p.tracks[0].notes[0].id;
+    p.edit(&[id], |n| {
+        n.add_handle(0.3).unwrap();
+        n.add_handle(0.7).unwrap();
+    });
+    assert_eq!(render::mix(&p), original);
+}
+
+#[test]
+fn gluing_does_not_jump_over_a_deleted_note() {
+    let mut p = tone_project();
+    let first = p.tracks[0].notes[0].clone();
+    let second = p.split_note(first.id, first.start + first.length / 3.0).unwrap();
+    let third = p.split_note(second, first.start + first.length * 2.0 / 3.0).unwrap();
+    p.delete_notes(&[second]);
+    assert!(!p.merge_with_next(first.id));
+    assert!(p.note(third).is_some() && p.note(second).is_some_and(|n| n.deleted));
+}
+
+#[test]
+fn auto_stretch_fits_a_track_and_can_be_repeated() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    p.tempo = music::TempoMap::constant(100.0);
+    let source: Vec<f64> = p.tracks[0].notes.iter().map(|n| n.start).collect();
+    // Recorded at 50 BPM into a 100 BPM song: everything happens twice as soon.
+    for _ in 0..2 {
+        p.stretch_track(0, 50.0);
+        for (n, was) in p.tracks[0].notes.iter().zip(&source) {
+            assert!((n.start - was / 2.0).abs() < 1e-9);
+        }
+    }
+    p.stretch_track(0, f64::NAN);
+    p.stretch_track(9, 120.0);
+    assert!((p.tracks[0].notes[1].start - source[1] / 2.0).abs() < 1e-9);
+}

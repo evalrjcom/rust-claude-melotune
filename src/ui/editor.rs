@@ -52,7 +52,7 @@ fn draw_blob(s: &State, w: &Widget, ti: usize, track: &Track, n: &Note) {
     let to = (w.x() + w.w() - x0).min(width);
     for px in from..to {
         let frac = f64::from(px) / f64::from(width);
-        let src = n.src_start as f64 + frac * (n.src_end - n.src_start) as f64;
+        let src = n.src_start as f64 + n.src_fraction(frac) * (n.src_end - n.src_start) as f64;
         let hop = a.hop.max(1) as f64;
         let level = match voice {
             Some(v) => {
@@ -85,6 +85,16 @@ fn draw_blob(s: &State, w: &Widget, ti: usize, track: &Track, n: &Note) {
     if selected {
         draw::draw_rect(x0, mid - (s.row * 0.5) as i32, width, (s.row as i32).max(4));
     }
+    // Time handles.
+    if !n.handles.is_empty() || (s.tool == Tool::Handles && selected) {
+        draw::set_draw_color(Color::from_rgb(255, 220, 90));
+        let half = (s.row * 0.8) as i32;
+        for h in &n.handles {
+            let hx = x0 + (f64::from(h.out) * f64::from(width)) as i32;
+            draw::draw_line(hx, mid - half, hx, mid + half);
+            draw::draw_rect_fill(hx - 3, mid - half - 3, 7, 6, Color::from_rgb(255, 220, 90));
+        }
+    }
     // Pitch curve.
     if track.algorithm.is_pitched() {
         // v1.1.0: cached, so playback repaints do not recompute every curve.
@@ -93,7 +103,8 @@ fn draw_blob(s: &State, w: &Widget, ti: usize, track: &Track, n: &Note) {
         let step = (curve.len() / width.max(1) as usize).max(1);
         let mut last: Option<(i32, i32)> = None;
         for (i, p) in curve.iter().enumerate().step_by(step) {
-            let x = x0 + (i as f64 / curve.len().max(1) as f64 * f64::from(width)) as i32;
+            let at = n.out_fraction(i as f64 / curve.len().max(1) as f64);
+            let x = x0 + (at * f64::from(width)) as i32;
             let y = s.y_of(w.y(), *p);
             if let Some((lx, ly)) = last {
                 draw::draw_line(lx, ly, x, y);
@@ -126,7 +137,7 @@ pub fn draw_editor(s: &State, w: &Widget) {
     let rows = s.row as i32 + 1;
     for m in low.max(0)..=high.min(127) {
         let degree = (m - i32::from(s.project.scale.root)).rem_euclid(12) as u8;
-        let in_scale = s.project.scale.kind.intervals().contains(&degree);
+        let in_scale = s.project.scale.has(degree);
         let cy = s.y_of(y, m as f32);
         let color = if degree == 0 {
             (52, 55, 66)
@@ -160,13 +171,13 @@ pub fn draw_editor(s: &State, w: &Widget) {
     // Ruler and beat grid.
     draw::draw_rect_fill(x, y, wd, RULER_H, Color::from_rgb(55, 58, 64));
     let tempo = &s.project.tempo;
-    let bar = i64::from(tempo.beats_per_bar.max(1));
     let first = tempo.seconds_to_beat(s.scroll).floor().max(0.0) as i64;
     let last = tempo.seconds_to_beat(s.time_of(x, x + wd)).ceil() as i64;
     let dense = s.pps * tempo.beat_to_seconds(1.0) < 14.0;
     draw::set_font(Font::Helvetica, 11);
     for beat in first..=last.min(first + 5000) {
-        let on_bar = beat % bar == 0;
+        let (number, bar_start, _) = tempo.bar_at(beat);
+        let on_bar = bar_start == beat;
         if dense && !on_bar {
             continue;
         }
@@ -180,10 +191,16 @@ pub fn draw_editor(s: &State, w: &Widget) {
             Color::from_rgb(62, 65, 72)
         });
         draw::draw_line(bx, body, bx, y + ht);
-        if on_bar && (!dense || (beat / bar) % 4 == 0) {
+        if on_bar && (!dense || number % 4 == 0) {
             draw::set_draw_color(Color::from_rgb(200, 200, 200));
             draw::draw_line(bx, y + 4, bx, y + RULER_H);
-            draw::draw_text(&(beat / bar + 1).to_string(), bx + 3, y + 15);
+            // A signature change is labelled where it takes effect.
+            let change = tempo.signatures().iter().skip(1).find(|c| i64::from(c.0) == beat);
+            let label = match change {
+                Some((_, beats)) => format!("{} ({beats}/4)", number + 1),
+                None => (number + 1).to_string(),
+            };
+            draw::draw_text(&label, bx + 3, y + 15);
         }
     }
     if let Some((a, b)) = s.loop_range {
@@ -206,12 +223,12 @@ pub fn draw_editor(s: &State, w: &Widget) {
     let order = (0..s.project.tracks.len()).filter(|i| *i != s.active).chain(std::iter::once(s.active));
     for ti in order {
         if let Some(t) = s.project.tracks.get(ti).filter(|t| t.visible) {
-            for n in &t.notes {
+            for n in t.notes.iter().filter(|n| n.live()) {
                 draw_blob(s, w, ti, t, n);
             }
         }
     }
-    if let Drag::Band { x: ax, y: ay, to_x, to_y, .. } = s.drag {
+    if let Drag::Band { x: ax, y: ay, to_x, to_y, .. } | Drag::Zoom { x: ax, y: ay, to_x, to_y } = s.drag {
         draw::set_draw_color(Color::White);
         draw::draw_rect(ax.min(to_x), ay.min(to_y), (ax - to_x).abs(), (ay - to_y).abs());
     }
@@ -252,7 +269,7 @@ fn hit(s: &State, w: &Widget, mx: i32, my: i32) -> Option<(usize, u64, i32, i32)
     let order = std::iter::once(s.active).chain((0..s.project.tracks.len()).filter(|i| *i != s.active));
     for ti in order {
         let Some(t) = s.project.tracks.get(ti).filter(|t| t.visible) else { continue };
-        for n in t.notes.iter().rev() {
+        for n in t.notes.iter().rev().filter(|n| n.live()) {
             let (x0, x1) = (s.x_of(w.x(), n.start), s.x_of(w.x(), n.end()));
             let mid = s.y_of(w.y(), n.pitch);
             if mx >= x0 && mx <= x1.max(x0 + 3) && f64::from((my - mid).abs()) <= (s.row * 0.7).max(6.0) {
@@ -316,9 +333,40 @@ fn drag_notes(s: &mut State, mx: i32, my: i32) {
             (Tool::Amplitude, _) => n.gain_db = o.gain_db + fine / 5.0,
             (Tool::Sibilant, _) => n.sibilant_db = o.sibilant_db + fine / 3.0,
             (Tool::Attack, _) => n.attack = o.attack + fine / 80.0,
-            (Tool::Fade | Tool::Split, _) => {}
+            (Tool::LevelGlide, _) => n.level_glide = o.level_glide + dt as f32,
+            (Tool::FormantGlide, _) => n.formant_glide = o.formant_glide + dt as f32,
+            (Tool::Fade | Tool::Split | Tool::Handles | Tool::Zoom, _) => {}
         }
     });
+}
+
+/// Handles tool: grabs the handle under the cursor or makes one there;
+/// a double-click removes it.
+fn push_handle(s: &mut State, id: u64, mx: i32, x0: i32, x1: i32, double: bool) {
+    s.selection = [id].into();
+    let width = f64::from((x1 - x0).max(1));
+    let Some(n) = s.project.note(id) else { return };
+    let near = n.handles.iter().position(|h| (x0 + (f64::from(h.out) * width) as i32 - mx).abs() <= 5);
+    if double {
+        if let Some(i) = near {
+            s.change(|p| {
+                p.edit(&[id], |n| {
+                    n.handles.remove(i);
+                })
+            });
+        }
+        return;
+    }
+    let before = Box::new(s.project.clone());
+    let at = (f64::from(mx - x0) / width) as f32;
+    let mut index = near;
+    if index.is_none() {
+        s.project.edit(&[id], |n| index = n.add_handle(at));
+    }
+    let from = index.and_then(|i| s.project.note(id)?.handles.get(i)).map(|h| h.out);
+    if let (Some(index), Some(from)) = (index, from) {
+        s.drag = Drag::Handle { id, index, x: mx, from, before };
+    }
 }
 
 fn push(s: &mut State, w: &Widget, send: &app::Sender<Msg>) {
@@ -338,7 +386,16 @@ fn push(s: &mut State, w: &Widget, send: &app::Sender<Msg>) {
     if mx < w.x() + KEY_W {
         return;
     }
-    let ctrl = app::event_state().intersects(Shortcut::Ctrl | Shortcut::Shift);
+    if s.tool == Tool::Zoom {
+        if app::event_clicks() {
+            s.fit(w.w(), w.h());
+            s.drag = Drag::None;
+        } else {
+            s.drag = Drag::Zoom { x: mx, y: my, to_x: mx, to_y: my };
+        }
+        return;
+    }
+    let ctrl = app::event_state().intersects(Shortcut::Command | Shortcut::Shift);
     let Some((ti, id, x0, x1)) = hit(s, w, mx, my) else {
         let keep = if ctrl { s.selection.clone() } else { Default::default() };
         s.selection = keep.clone();
@@ -371,6 +428,10 @@ fn push(s: &mut State, w: &Widget, send: &app::Sender<Msg>) {
                 s.split_click = Some(id);
             }
         }
+        return;
+    }
+    if s.tool == Tool::Handles {
+        push_handle(s, id, mx, x0, x1, double);
         return;
     }
     if double {
@@ -424,7 +485,8 @@ fn drag(s: &mut State, w: &Widget) {
             let (t0, t1) = (s.time_of(w.x(), ax.min(mx)), s.time_of(w.x(), ax.max(mx)));
             let (hi, lo) = (s.pitch_of(w.y(), ay.min(my)), s.pitch_of(w.y(), ay.max(my)));
             // The band reaches across every visible track.
-            for n in s.project.tracks.iter().filter(|t| t.visible).flat_map(|t| &t.notes) {
+            let visible = s.project.tracks.iter().filter(|t| t.visible).flat_map(|t| &t.notes);
+            for n in visible.filter(|n| n.live()) {
                 if n.start < t1 && n.end() > t0 && n.pitch <= hi + 0.5 && n.pitch >= lo - 0.5 {
                     chosen.insert(n.id);
                 }
@@ -436,12 +498,34 @@ fn drag(s: &mut State, w: &Widget) {
             let to = s.time_of(w.x(), mx).max(0.0);
             s.loop_range = ((to - from).abs() > 0.05).then_some((from.min(to), from.max(to)));
         }
+        Drag::Handle { id, index, x, from, .. } => {
+            let (id, index, from, dx) = (*id, *index, *from, mx - *x);
+            if let Some(length) = s.project.note(id).map(|n| n.length) {
+                let to = from + (f64::from(dx) / (length * s.pps).max(1.0)) as f32;
+                s.project.edit(&[id], |n| n.move_handle(index, to));
+            }
+        }
+        Drag::Zoom { to_x, to_y, .. } => (*to_x, *to_y) = (mx, my),
         Drag::None => {}
     }
 }
 
-fn release(s: &mut State, send: &app::Sender<Msg>) {
+fn release(s: &mut State, w: &Widget, send: &app::Sender<Msg>) {
     match std::mem::replace(&mut s.drag, Drag::None) {
+        Drag::Handle { before, .. } if !before.same_content(&s.project) => {
+            s.history.push(*before);
+            s.dirty = true;
+        }
+        Drag::Zoom { x, y, to_x, to_y } => {
+            if (to_x - x).abs() < 6 && (to_y - y).abs() < 6 {
+                let out = app::event_state().contains(Shortcut::Alt);
+                s.zoom_step(if out { 1.0 / 1.6 } else { 1.6 }, w.x(), w.y(), x, y);
+            } else {
+                let time = (s.time_of(w.x(), x.min(to_x)), s.time_of(w.x(), x.max(to_x)));
+                let pitch = (s.pitch_of(w.y(), y.max(to_y)), s.pitch_of(w.y(), y.min(to_y)));
+                s.zoom_to(time, pitch, w.w(), w.h());
+            }
+        }
         // v1.0.1: dragging away and back again is not an edit.
         Drag::Notes { before, changed: true, .. } if !before.same_content(&s.project) => {
             s.history.push(*before);
@@ -460,7 +544,7 @@ fn wheel(s: &mut State, w: &Widget) {
         _ => 0.0,
     };
     let state = app::event_state();
-    if state.contains(Shortcut::Ctrl) {
+    if state.contains(Shortcut::Command) {
         let t = s.time_of(w.x(), app::event_x());
         s.pps = (s.pps * 1.2f64.powf(-dir)).clamp(5.0, 3000.0);
         s.scroll = (t - f64::from(app::event_x() - w.x() - KEY_W) / s.pps).max(0.0);
@@ -520,7 +604,7 @@ pub fn attach_editor(w: &mut Widget, state: Rc<RefCell<State>>, send: app::Sende
                 push(&mut s, w, &send);
             }
             Event::Drag => drag(&mut s, w),
-            Event::Released => release(&mut s, &send),
+            Event::Released => release(&mut s, w, &send),
             Event::MouseWheel => wheel(&mut s, w),
             Event::KeyDown => {
                 if !key(&mut s) {
