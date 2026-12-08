@@ -1,0 +1,93 @@
+//! Audio-to-MIDI export (Standard MIDI File, format 1).
+
+use crate::model::Project;
+use std::io::{self, Write};
+use std::path::Path;
+
+const PPQ: f64 = 480.0;
+
+fn var_len(out: &mut Vec<u8>, mut v: u32) {
+    v = v.min(0x0FFF_FFFF);
+    let mut bytes = [0u8; 4];
+    let mut i = 3;
+    bytes[i] = (v & 0x7F) as u8;
+    while v > 0x7F {
+        v >>= 7;
+        i -= 1;
+        bytes[i] = (v & 0x7F) as u8 | 0x80;
+    }
+    out.extend_from_slice(&bytes[i..]);
+}
+
+/// Serialises absolute-tick events into one MTrk chunk.
+fn chunk(mut events: Vec<(u32, u8, Vec<u8>)>) -> Vec<u8> {
+    // The middle key orders note-offs before note-ons on the same tick.
+    events.sort_by_key(|e| (e.0, e.1));
+    let mut body = Vec::new();
+    let mut last = 0;
+    for (tick, _, data) in events {
+        var_len(&mut body, tick - last);
+        body.extend(data);
+        last = tick;
+    }
+    body.extend([0x00, 0xFF, 0x2F, 0x00]);
+    let mut out = b"MTrk".to_vec();
+    out.extend((body.len() as u32).to_be_bytes());
+    out.extend(body);
+    out
+}
+
+pub fn encode(project: &Project) -> Vec<u8> {
+    let tick = |seconds: f64| (project.tempo.seconds_to_beat(seconds) * PPQ).round().max(0.0) as u32;
+    let mut tempo = Vec::new();
+    let beats = project.tempo.points();
+    for (i, p) in beats.iter().enumerate() {
+        // Ramps are approximated with one tempo event per beat.
+        let mut list = vec![(p.beat, p.bpm)];
+        if let (true, Some(next)) = (p.ramp, beats.get(i + 1)) {
+            let mut b = p.beat + 1.0;
+            while b < next.beat && list.len() < 4096 {
+                list.push((b, p.bpm + (next.bpm - p.bpm) * (b - p.beat) / (next.beat - p.beat)));
+                b += 1.0;
+            }
+        }
+        for (beat, bpm) in list {
+            let us = (60_000_000.0 / bpm).round() as u32;
+            let b = us.to_be_bytes();
+            tempo.push(((beat * PPQ) as u32, 0, vec![0xFF, 0x51, 0x03, b[1], b[2], b[3]]));
+        }
+    }
+    tempo.push((0, 0, vec![0xFF, 0x58, 0x04, project.tempo.beats_per_bar.clamp(1, 32) as u8, 2, 24, 8]));
+    let mut chunks = vec![chunk(tempo)];
+    for (i, t) in project.tracks.iter().enumerate() {
+        // Channel 10 is reserved for drums.
+        let drums = !t.algorithm.is_pitched();
+        let channel: u8 = if drums { 9 } else { [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15][i % 15] };
+        let mut name = vec![0xFF, 0x03];
+        let label: Vec<u8> = t.name.bytes().take(127).collect();
+        name.push(label.len() as u8);
+        name.extend(label);
+        let mut events = vec![(0, 0, name)];
+        for n in t.notes.iter().filter(|n| !n.muted) {
+            let key = if drums { 38 } else { n.pitch.round().clamp(0.0, 127.0) as u8 };
+            let velocity =
+                (127.0 + 2.0 * (20.0 * n.rms.max(1e-5).log10() + n.gain_db)).clamp(1.0, 127.0) as u8;
+            let on = tick(n.start);
+            events.push((on, 2, vec![0x90 | channel, key, velocity]));
+            events.push((tick(n.end()).max(on + 1), 1, vec![0x80 | channel, key, 0]));
+        }
+        chunks.push(chunk(events));
+    }
+    let mut out = b"MThd".to_vec();
+    out.extend(6u32.to_be_bytes());
+    out.extend(1u16.to_be_bytes());
+    out.extend((chunks.len() as u16).to_be_bytes());
+    out.extend((PPQ as u16).to_be_bytes());
+    out.extend(chunks.into_iter().flatten());
+    out
+}
+
+pub fn export(project: &Project, path: &Path) -> io::Result<()> {
+    let data = encode(project);
+    crate::project::atomic_write(path, |f| f.write_all(&data))
+}

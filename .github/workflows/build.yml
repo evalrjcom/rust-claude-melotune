@@ -1,0 +1,75 @@
+name: build
+on:
+  push:
+    branches: [main, "claude/**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libx11-dev libxext-dev libxft-dev libxinerama-dev \
+            libxcursor-dev libxfixes-dev libxrender-dev libfontconfig1-dev libpango1.0-dev \
+            libgl1-mesa-dev libglu1-mesa-dev
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --release -- -D warnings
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - run: mkdir dist && cp target/release/melotune dist/melotune_v1.0.0_linux_x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/
+
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            tag: msvc
+          - target: x86_64-pc-windows-gnu
+            tag: mingw
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - if: matrix.tag == 'mingw'
+        run: echo "C:\mingw64\bin" >> $env:GITHUB_PATH
+      - if: matrix.tag == 'mingw'
+        run: echo "CMAKE_GENERATOR=Ninja" >> $env:GITHUB_ENV
+      - run: cargo build --locked --release --no-default-features --target ${{ matrix.target }}
+      - run: |
+          mkdir dist
+          copy target/${{ matrix.target }}/release/melotune.exe dist/melotune_v1.0.0_windows_x86_64_${{ matrix.tag }}.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.tag }}
+          path: dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum melotune_* > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "MeloTune $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,170 @@
+//! cpal playback and recording. Streams are dropped (and the device released)
+//! as soon as the `Player` or `Recorder` goes away.
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+const MAX_RECORD_SECONDS: usize = 600;
+
+pub fn output_rate() -> Option<u32> {
+    let device = cpal::default_host().default_output_device()?;
+    Some(device.default_output_config().ok()?.sample_rate().0)
+}
+
+struct Shared {
+    position: AtomicUsize,
+    done: AtomicBool,
+    failed: AtomicBool,
+}
+
+pub struct Player {
+    _stream: Stream,
+    shared: Arc<Shared>,
+    pub rate: u32,
+}
+
+fn output_stream<T: SizedSample + FromSample<f32>>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    data: Arc<Vec<f32>>,
+    range: (usize, usize),
+    looping: bool,
+    shared: Arc<Shared>,
+) -> Result<Stream, String> {
+    let channels = usize::from(config.channels).max(1);
+    let failed = shared.clone();
+    device
+        .build_output_stream(
+            config,
+            move |out: &mut [T], _| {
+                // No locks or allocation on the audio thread.
+                let mut pos = shared.position.load(Ordering::Relaxed);
+                for frame in out.chunks_mut(channels) {
+                    if pos >= range.1 {
+                        if looping && range.1 > range.0 {
+                            pos = range.0;
+                        } else {
+                            shared.done.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    let v = if pos < range.1 {
+                        let v = data.get(pos).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
+                        pos += 1;
+                        v
+                    } else {
+                        0.0
+                    };
+                    frame.iter_mut().for_each(|s| *s = T::from_sample(v));
+                }
+                shared.position.store(pos, Ordering::Relaxed);
+            },
+            move |_| failed.failed.store(true, Ordering::Relaxed),
+            None,
+        )
+        .map_err(|e| e.to_string())
+}
+
+impl Player {
+    /// Plays `data` (already at the device rate) between `range` samples.
+    pub fn start(
+        data: Vec<f32>,
+        from: usize,
+        range: (usize, usize),
+        looping: bool,
+    ) -> Result<Player, String> {
+        let device = cpal::default_host().default_output_device().ok_or("no audio output device")?;
+        let supported = device.default_output_config().map_err(|e| e.to_string())?;
+        let config = supported.config();
+        let end = range.1.min(data.len());
+        let range = (range.0.min(end), end);
+        let shared = Arc::new(Shared {
+            position: AtomicUsize::new(from.clamp(range.0, range.1)),
+            done: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        });
+        let data = Arc::new(data);
+        let s = shared.clone();
+        let stream = match supported.sample_format() {
+            SampleFormat::F32 => output_stream::<f32>(&device, &config, data, range, looping, s),
+            SampleFormat::I16 => output_stream::<i16>(&device, &config, data, range, looping, s),
+            SampleFormat::U16 => output_stream::<u16>(&device, &config, data, range, looping, s),
+            SampleFormat::I32 => output_stream::<i32>(&device, &config, data, range, looping, s),
+            f => Err(format!("unsupported device format {f}")),
+        }?;
+        stream.play().map_err(|e| e.to_string())?;
+        Ok(Player { _stream: stream, shared, rate: config.sample_rate.0 })
+    }
+
+    pub fn seconds(&self) -> f64 {
+        self.shared.position.load(Ordering::Relaxed) as f64 / f64::from(self.rate)
+    }
+
+    pub fn finished(&self) -> bool {
+        self.shared.done.load(Ordering::Relaxed) || self.shared.failed.load(Ordering::Relaxed)
+    }
+}
+
+pub struct Recorder {
+    _stream: Stream,
+    buffer: Arc<Mutex<Vec<f32>>>,
+    pub rate: u32,
+}
+
+fn input_stream<T: SizedSample>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    buffer: Arc<Mutex<Vec<f32>>>,
+    limit: usize,
+) -> Result<Stream, String>
+where
+    f32: FromSample<T>,
+{
+    let channels = usize::from(config.channels).max(1);
+    device
+        .build_input_stream(
+            config,
+            move |data: &[T], _| {
+                if let Ok(mut b) = buffer.lock() {
+                    for frame in data.chunks(channels) {
+                        if b.len() >= limit {
+                            break;
+                        }
+                        let sum: f32 = frame.iter().map(|s| f32::from_sample(*s)).sum();
+                        b.push(sum / frame.len() as f32);
+                    }
+                }
+            },
+            |e| eprintln!("melotune: recording error: {e}"),
+            None,
+        )
+        .map_err(|e| e.to_string())
+}
+
+impl Recorder {
+    pub fn start() -> Result<Recorder, String> {
+        let device = cpal::default_host().default_input_device().ok_or("no audio input device")?;
+        let supported = device.default_input_config().map_err(|e| e.to_string())?;
+        let config = supported.config();
+        let rate = config.sample_rate.0;
+        let limit = rate as usize * MAX_RECORD_SECONDS;
+        let buffer = Arc::new(Mutex::new(Vec::with_capacity(rate as usize * 60)));
+        let b = buffer.clone();
+        let stream = match supported.sample_format() {
+            SampleFormat::F32 => input_stream::<f32>(&device, &config, b, limit),
+            SampleFormat::I16 => input_stream::<i16>(&device, &config, b, limit),
+            SampleFormat::U16 => input_stream::<u16>(&device, &config, b, limit),
+            SampleFormat::I32 => input_stream::<i32>(&device, &config, b, limit),
+            f => Err(format!("unsupported device format {f}")),
+        }?;
+        stream.play().map_err(|e| e.to_string())?;
+        Ok(Recorder { _stream: stream, buffer, rate })
+    }
+
+    pub fn finish(self) -> Vec<f32> {
+        let Recorder { _stream, buffer, .. } = self;
+        drop(_stream);
+        buffer.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default()
+    }
+}
