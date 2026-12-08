@@ -11,7 +11,8 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 const MAGIC: &str = "MELOTUNE 1";
-const MAX_PROJECT_BYTES: u64 = 16 * 1024 * 1024;
+// v1.3.1: room for MAX_NOTES notes; 16 MiB could be too small for them.
+const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Writes through an exclusively-created temporary file, then renames over the
 /// destination. The destination is untouched if anything fails.
@@ -68,6 +69,12 @@ pub fn guard_source(project: &Project, path: &Path) -> io::Result<()> {
 /// get one written next to the project first.
 pub fn save(project: &mut Project, path: &Path) -> io::Result<()> {
     guard_source(project, path)?;
+    // v1.3.1: never write a project that the loader would refuse to open.
+    if project.tracks.iter().map(|t| t.notes.len()).sum::<usize>() > MAX_NOTES {
+        return Err(io::Error::other(format!(
+            "more than {MAX_NOTES} notes; delete pasted copies or remove a track"
+        )));
+    }
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),

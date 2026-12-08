@@ -1,10 +1,10 @@
-# MeloTune Developer Guide v1.3.0
+# MeloTune Developer Guide v1.3.1
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `src/melotune_v1.3.0.rs` | Binary entry point and CLI |
+| `src/melotune_v1.3.1.rs` | Binary entry point and CLI |
 | `src/lib.rs` | Headless core |
 | `src/analysis.rs` | YIN, segmentation, onsets, multi-pitch separation, tempo, chords |
 | `src/render.rs` | PSOLA / WSOLA resynthesis, Sound Editor filter, mix |
@@ -131,6 +131,14 @@ takes the version from `Cargo.toml` and the notes from that version's `CHANGELOG
 section, uploads to a draft, then publishes. A version that is already published is
 left alone, so ordinary merges release nothing. Binary names follow the version.
 
+## Audit notes (v1.3.1)
+
+Fixes are listed in `CHANGELOG.md` and marked `// v1.3.1:`. Library fixes have tests at
+the end of `tests/core.rs`, with seeded random editing (render, save, reload) and damaged
+project files. GUI fixes have no automated test. `Track::rendered_len` is the single
+definition of a track's length; it is capped, which bounds but does not remove the memory
+a crafted project can ask for.
+
 ## Audit notes (v1.0.1)
 
 Fixes are listed in `CHANGELOG.md` and marked `// v1.0.1:` in the code. The main
@@ -141,7 +149,7 @@ and the `rate` line check.
 Open items:
 
 - The GUI, recording and autosave timing have no automated test.
-- Exporting a single track and some per-note work cannot be cancelled mid-way.
+- Some per-note work cannot be cancelled mid-way.
 - Tempo, key and chord detection and project save run on the UI thread.
 - Undo snapshots copy all note lists (100 steps).
 - Polyphonic detection is capped at 4000 notes per track.

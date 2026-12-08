@@ -14,6 +14,11 @@ pub const MAX_NOTES: usize = 100_000;
 pub const MAX_HANDLES: usize = 16;
 /// Closest two time handles (or a handle and a note edge) may be, as a fraction.
 const HANDLE_GAP: f32 = 0.01;
+/// Latest start and longest length a note can hold, seconds.
+const MAX_START: f64 = 3600.0;
+const MAX_LENGTH: f64 = 600.0;
+/// Longest rendered track, in samples, whatever a project file asks for.
+const MAX_RENDER: usize = 4 * crate::wav::MAX_FRAMES;
 
 /// A time handle (v1.3.0): the sound found `src` of the way through the source
 /// is heard `out` of the way through the note.
@@ -256,8 +261,8 @@ impl Note {
                 d
             }
         }
-        self.start = if self.start.is_finite() { self.start.clamp(0.0, 3600.0) } else { 0.0 };
-        self.length = if self.length.is_finite() { self.length.clamp(0.01, 600.0) } else { 0.1 };
+        self.start = if self.start.is_finite() { self.start.clamp(0.0, MAX_START) } else { 0.0 };
+        self.length = if self.length.is_finite() { self.length.clamp(0.01, MAX_LENGTH) } else { 0.1 };
         self.pitch = f(self.pitch, 0.0, 127.0, 60.0);
         self.pitch_orig = f(self.pitch_orig, 0.0, 127.0, 60.0);
         self.rms = f(self.rms, 0.0, 8.0, 0.0);
@@ -320,6 +325,30 @@ pub struct Track {
     pub solo: bool,
     pub visible: bool,
     pub sound: Sound,
+}
+
+impl Track {
+    /// Samples the rendered track occupies (v1.3.1).
+    pub fn rendered_len(&self, rate: u32) -> usize {
+        let sr = f64::from(rate);
+        let source = self.audio.samples.len();
+        let at = |t: f64| (t * sr).round().max(0.0) as usize;
+        let mut len = source;
+        for n in self.notes.iter().filter(|n| n.live()) {
+            // v1.3.1: a copy at the very end keeps its fade-out (it was cut: a click).
+            let ramp = if n.pasted { rate as usize / 100 } else { 0 };
+            len = len.max(at(n.end()) + ramp);
+        }
+        // v1.3.1: the audio after the last note moves with it. Moving or
+        // stretching that note used to cut the release or reverb off.
+        if self.algorithm != Algorithm::Polyphonic {
+            let last = self.notes.iter().filter(|n| !n.pasted).max_by_key(|n| n.src_start);
+            if let Some(last) = last.filter(|n| n.timing_edited(rate)) {
+                len = len.max(at(last.end()) + source.saturating_sub(last.src_end));
+            }
+        }
+        len.min(MAX_RENDER.max(source))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -477,6 +506,10 @@ impl Project {
     /// Note Separation tool: cuts a note at a timeline position.
     pub fn split_note(&mut self, id: u64, at: f64) -> Option<u64> {
         let (ti, ni) = self.find(id)?;
+        // v1.3.1: splitting respects the note limit too.
+        if self.tracks.iter().map(|t| t.notes.len()).sum::<usize>() >= MAX_NOTES {
+            return None;
+        }
         let new_id = self.new_id();
         let rate = self.sample_rate;
         let n = &mut self.tracks[ti].notes[ni];
@@ -541,6 +574,9 @@ impl Project {
             // v1.3.0: a deleted neighbour is not skipped over (that would bring
             // its audio back).
             .filter(|(_, b)| b.deleted == a.deleted)
+            // v1.3.1: two copies glue only if they join in the source and on the
+            // timeline; unrelated copies used to merge, with the audio between.
+            .filter(|(_, b)| !a.pasted || (b.src_start == a.src_end && (b.start - a.end()).abs() < 0.01))
             .map(|(j, _)| j)
         else {
             return false;
@@ -586,7 +622,7 @@ impl Project {
             .filter(|(_, n)| n.live() && set.contains(&n.id))
             .map(|(audio, n)| (audio.clone(), n.clone()))
             .collect();
-        Clipboard { items }
+        Clipboard { items, a4: self.a4 }
     }
 
     /// Pastes with the earliest note at `at` seconds, each into the track it
@@ -595,20 +631,31 @@ impl Project {
         let first = clip.items.iter().map(|(_, n)| n.start).fold(f64::MAX, f64::min);
         let mut total: usize = self.tracks.iter().map(|t| t.notes.len()).sum();
         let mut ids = Vec::new();
+        // v1.3.1: A4 may have changed since the copy.
+        let retune = if clip.a4 > 0.0 { 12.0 * (clip.a4 / self.a4).log2() } else { 0.0 };
         for (audio, note) in &clip.items {
             let Some(ti) = self.tracks.iter().position(|t| Arc::ptr_eq(&t.audio, audio)) else { continue };
             if total >= MAX_NOTES {
                 break;
             }
             // Re-analysis replaces the voices a polyphonic note refers to.
-            let voices = self.tracks[ti].analysis.voices.len();
             let poly = self.tracks[ti].algorithm == Algorithm::Polyphonic;
-            if note.voice.is_some() != poly || note.voice.is_some_and(|v| v >= voices) {
+            // v1.3.1: the note must lie inside its voice, or the saved project
+            // could not be opened again.
+            let fits =
+                |v: usize| {
+                    self.tracks[ti].analysis.voices.get(v).is_some_and(|v| {
+                        note.src_start >= v.offset && note.src_end <= v.offset + v.audio.len()
+                    })
+                };
+            if note.voice.is_some() != poly || note.voice.is_some_and(|v| !fits(v)) {
                 continue;
             }
             let mut n = note.clone();
             n.id = self.new_id();
             n.pasted = true;
+            n.pitch += retune;
+            n.pitch_orig += retune;
             n.start = at.max(0.0) + (note.start - first);
             n.sanitize();
             ids.push(n.id);
@@ -637,11 +684,16 @@ impl Project {
     }
 
     /// Replaces the tempo map and moves every note and chord so that it keeps
-    /// its musical position (Auto Stretch, v1.3.0).
-    pub fn retime(&mut self, tempo: TempoMap) {
-        let old = std::mem::replace(&mut self.tempo, tempo);
-        let new = &self.tempo;
-        let map = |t: f64| new.beat_to_seconds(old.seconds_to_beat(t));
+    /// its musical position (Auto Stretch, v1.3.0). Returns false, changing
+    /// nothing, when a note would no longer fit on the timeline.
+    // v1.3.1: positions used to be clamped, piling notes on top of each other.
+    pub fn retime(&mut self, tempo: TempoMap) -> bool {
+        let old = &self.tempo;
+        let map = |t: f64| tempo.beat_to_seconds(old.seconds_to_beat(t));
+        let mut notes = self.tracks.iter().flat_map(|t| &t.notes);
+        if !notes.all(|n| fits_timeline(map(n.start), map(n.end()))) {
+            return false;
+        }
         for n in self.tracks.iter_mut().flat_map(|t| &mut t.notes) {
             let (a, b) = (map(n.start), map(n.end()));
             n.start = a;
@@ -651,39 +703,56 @@ impl Project {
         for c in &mut self.chords {
             c.time = map(c.time).max(0.0);
         }
+        self.tempo = tempo;
+        true
     }
 
     /// Auto Stretch (v1.3.0): fits a track recorded at `bpm` to the song's
     /// tempo, working from the recording's own timing so it can be repeated.
-    pub fn stretch_track(&mut self, track: usize, bpm: f64) {
+    /// Returns false, changing nothing, when it cannot be done.
+    pub fn stretch_track(&mut self, track: usize, bpm: f64) -> bool {
         let sr = f64::from(self.sample_rate);
-        let tempo = self.tempo.clone();
-        let Some(t) = self.tracks.get_mut(track).filter(|_| (20.0..=400.0).contains(&bpm)) else { return };
+        let tempo = &self.tempo;
+        let Some(t) = self.tracks.get_mut(track).filter(|_| (20.0..=400.0).contains(&bpm)) else {
+            return false;
+        };
         let map = |sample: usize| tempo.beat_to_seconds(sample as f64 / sr * bpm / 60.0);
+        let mut own = t.notes.iter().filter(|n| !n.pasted);
+        if !own.all(|n| fits_timeline(map(n.src_start), map(n.src_end))) {
+            return false;
+        }
         for n in t.notes.iter_mut().filter(|n| !n.pasted) {
             n.start = map(n.src_start);
             n.length = map(n.src_end) - n.start;
             n.sanitize();
         }
+        true
     }
 
     /// Timeline length in seconds, including moved notes.
     pub fn duration(&self) -> f64 {
-        let sr = f64::from(self.sample_rate);
-        self.tracks
-            .iter()
-            .flat_map(|t| {
-                let ends = t.notes.iter().filter(|n| n.live()).map(Note::end);
-                std::iter::once(t.audio.samples.len() as f64 / sr).chain(ends)
-            })
-            .fold(0.0, f64::max)
+        let rate = self.sample_rate;
+        self.tracks.iter().map(|t| t.rendered_len(rate) as f64 / f64::from(rate)).fold(0.0, f64::max)
     }
+
+    /// The listed notes, in one pass over the project (v1.3.1: looking each id
+    /// up on its own took quadratic time on large selections).
+    pub fn notes_in<'a>(&'a self, ids: &[u64]) -> impl Iterator<Item = &'a Note> + 'a {
+        let set: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        self.tracks.iter().flat_map(|t| &t.notes).filter(move |n| set.contains(&n.id))
+    }
+}
+
+fn fits_timeline(start: f64, end: f64) -> bool {
+    start <= MAX_START && end - start <= MAX_LENGTH
 }
 
 /// Notes copied for pasting.
 #[derive(Clone, Default)]
 pub struct Clipboard {
     items: Vec<(Arc<Audio>, Note)>,
+    /// Reference pitch the copied note numbers refer to.
+    a4: f32,
 }
 
 impl Clipboard {

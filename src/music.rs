@@ -454,9 +454,17 @@ impl TempoMap {
         if !(span > 0.0 && (20.0..=400.0).contains(&bpm)) {
             return Err("that would need a tempo outside 20-400 BPM".into());
         }
-        // Later changes up to `beat` would bend the line being drawn.
-        self.points.retain(|p| p.beat <= from.beat || p.beat > beat);
+        // Changes in between would bend the line being drawn. v1.3.1: one at
+        // `beat` itself is kept (it used to be deleted).
+        let between = self.points.iter().rev().find(|p| p.beat > from.beat && p.beat < beat).copied();
+        self.points.retain(|p| p.beat <= from.beat || p.beat >= beat);
         self.set(TempoPoint { beat: from.beat, bpm, ramp: false });
+        // v1.3.1: pin the assigned beat, so assigning a later one does not move
+        // it again. The tempo after it stays what it was, or carries on.
+        if !self.points.iter().any(|p| p.beat == beat) {
+            let after = between.unwrap_or(TempoPoint { beat, bpm, ramp: false });
+            self.set(TempoPoint { beat, ..after });
+        }
         Ok(bpm)
     }
 

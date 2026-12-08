@@ -287,5 +287,9 @@ pub fn custom_scale(current: Scale) -> Option<Scale> {
         scale
     });
     window::Window::delete(win);
+    // v1.3.1: say why nothing happens instead of ignoring OK.
+    if result.is_some_and(|s| s.degrees == 0) {
+        super::alert("A scale needs at least one note. Nothing was changed.");
+    }
     result.filter(|s| s.degrees != 0)
 }

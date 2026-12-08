@@ -35,14 +35,16 @@ pub fn snap_pitch(project: &Project, pitch: f32, time: f64, snap: Snap) -> f32 {
 /// `center` pulls pitch centres toward the grid, `drift` removes pitch drift;
 /// both 0..1. Applied relative to the analysed original, so it is repeatable.
 pub fn correct_pitch(project: &mut Project, ids: &[u64], center: f32, drift: f32, snap: Snap) {
-    let ids: Vec<u64> = ids
+    // v1.3.1: one pass over the notes instead of a search per id.
+    let pitched: std::collections::HashSet<u64> = project
+        .tracks
         .iter()
-        .copied()
-        .filter(|id| project.find(*id).is_some_and(|(t, _)| project.tracks[t].algorithm.is_pitched()))
+        .filter(|t| t.algorithm.is_pitched())
+        .flat_map(|t| t.notes.iter().map(|n| n.id))
         .collect();
-    let targets: Vec<(u64, f32)> = ids
-        .iter()
-        .filter_map(|id| project.note(*id))
+    let ids: Vec<u64> = ids.iter().copied().filter(|id| pitched.contains(id)).collect();
+    let targets: Vec<(u64, f32)> = project
+        .notes_in(&ids)
         .map(|n| {
             let goal = snap_pitch(project, n.pitch, n.start + n.length / 2.0, snap);
             (n.id, n.pitch + (goal - n.pitch) * unit(center))
@@ -78,7 +80,9 @@ pub fn quantize_time(
         .unwrap_or_default();
     let ids: Vec<u64> = ids.iter().copied().filter(|i| !skip.contains(i)).collect();
     project.edit(&ids, |n| {
-        let goal = if refs.is_empty() {
+        // v1.3.1: a reference track with no notes moves nothing; it used to
+        // fall back to the tempo grid without saying so.
+        let goal = if reference.is_none() {
             Some(tempo.snap_seconds(n.start, division))
         } else {
             // Only follow reference notes that are plausibly the same event.
@@ -97,7 +101,7 @@ pub fn quantize_time(
 /// above it; both 0..1.
 pub fn level(project: &mut Project, ids: &[u64], quiet: f32, loud: f32) {
     let db = |n: &Note| 20.0 * n.rms.max(1e-5).log10();
-    let levels: Vec<f32> = ids.iter().filter_map(|id| project.note(*id)).map(db).collect();
+    let levels: Vec<f32> = project.notes_in(ids).map(db).collect();
     if levels.is_empty() {
         return;
     }

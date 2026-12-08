@@ -722,9 +722,10 @@ impl App {
         // v1.0.1: rendering runs on a worker; long exports froze the window.
         self.spawn("Exporting...", move |m| {
             let samples = match active.and_then(|i| p.tracks.get(i)) {
+                // v1.3.1: shows progress and can be cancelled, like the mix.
                 Some(t) => {
-                    m.stage("Rendering", 0);
-                    Some(render::render_track(t, p.sample_rate, p.a4))
+                    m.stage("Rendering", t.notes.len());
+                    render::render_track_with(t, p.sample_rate, p.a4, m)
                 }
                 None => render::mix_with(&p, m),
             };
@@ -909,13 +910,15 @@ impl App {
         let Some(v) = form(
             "Tempo and time signature at playhead bar",
             &[
-                Field::Slider { label: "BPM", min: 20.0, max: 300.0, step: 0.1, value: current.bpm },
+                // v1.3.1: the full ranges the map allows; a narrower slider
+                // silently lowered a faster tempo or a longer bar on OK.
+                Field::Slider { label: "BPM", min: 20.0, max: 400.0, step: 0.1, value: current.bpm },
                 Field::Choice {
                     label: "To next change",
                     options: ["Hold (sudden)", "Ramp (gradual)"].map(String::from).to_vec(),
                     value: usize::from(current.ramp),
                 },
-                Field::Slider { label: "Beats per bar", min: 1.0, max: 12.0, step: 1.0, value: beats as f64 },
+                Field::Slider { label: "Beats per bar", min: 1.0, max: 32.0, step: 1.0, value: beats as f64 },
                 Field::Choice {
                     label: "Audio",
                     options: ["Stays where it is", "Stretches with the tempo"].map(String::from).to_vec(),
@@ -925,16 +928,25 @@ impl App {
         ) else {
             return;
         };
+        let ramp = v[1] as usize == 1;
+        let mut fits = true;
         self.state.borrow_mut().change(|p| {
             let mut tempo = p.tempo.clone();
             tempo.set_signature(u32::try_from(beat).unwrap_or(0), v[2] as u32);
-            tempo.set(TempoPoint { beat: at, bpm: v[0], ramp: v[1] as usize == 1 });
+            // v1.3.1: only a changed tempo adds a point. Changing just the
+            // signature in the middle of a ramp used to bend the ramp.
+            if (v[0] - current.bpm).abs() > 0.05 || ramp != current.ramp {
+                tempo.set(TempoPoint { beat: at, bpm: v[0], ramp });
+            }
             if v[3] as usize == 1 {
-                p.retime(tempo);
+                fits = p.retime(tempo);
             } else {
                 p.tempo = tempo;
             }
         });
+        if !fits {
+            alert("That tempo would stretch notes beyond the timeline. Nothing was changed.");
+        }
     }
 
     /// Tempo assignment: says which bar and beat the playhead is on.
@@ -952,7 +964,7 @@ impl App {
                 Field::Slider {
                     label: "Beat",
                     min: 1.0,
-                    max: 12.0,
+                    max: 32.0,
                     step: 1.0,
                     value: (nearest - start + 1) as f64,
                 },
@@ -989,14 +1001,18 @@ impl App {
             &[Field::Slider {
                 label: "Track tempo (BPM)",
                 min: 20.0,
-                max: 300.0,
+                max: 400.0,
                 step: 0.1,
                 value: found.unwrap_or(song),
             }],
         ) else {
             return;
         };
-        self.state.borrow_mut().change(|p| p.stretch_track(index, v[0]));
+        let mut fits = true;
+        self.state.borrow_mut().change(|p| fits = p.stretch_track(index, v[0]));
+        if !fits {
+            alert("That would stretch notes beyond the timeline. Nothing was changed.");
+        }
     }
 
     fn detect_tempo(&mut self) {
@@ -1460,8 +1476,7 @@ impl App {
                         // together instead of collapsing them onto one value.
                         let shown = ids.iter().min().and_then(|id| p.note(*id)).cloned();
                         let Some(shown) = shown else { return };
-                        let first_start =
-                            ids.iter().filter_map(|id| p.note(*id)).fold(f64::MAX, |m, n| m.min(n.start));
+                        let first_start = p.notes_in(&ids).fold(f64::MAX, |m, n| m.min(n.start));
                         let shift = (v - shown.start).max(-first_start);
                         let interval = f - shown.pitch;
                         p.edit(&ids, |n| match i {

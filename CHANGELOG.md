@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.3.1 - 2026-12-08
+
+### Fixed
+
+- Moving or stretching the last note cut off the release or reverb after it.
+- A copy pasted from the very start or end of a file could click.
+- A glide with no previous note to come from still reprocessed the audio.
+- **Assign beat** moved a beat assigned earlier, and deleted a tempo change at
+  the assigned beat.
+- MIDI export with a moved bar 1 had shifted note times.
+- Changing only the time signature inside a tempo ramp bent the ramp; the tempo
+  boxes lowered tempos above 300 BPM and bars over 12 beats on OK.
+- Stretching beyond the timeline piled notes up; it is now refused.
+- Pasting after changing A4 gave the wrong pitch, and on Polyphonic tracks could
+  make a project that would not reopen.
+- Gluing could join unrelated pasted copies.
+- A project with too many notes could be saved but not opened.
+- Quantizing to an empty reference track quantized to the tempo grid instead.
+- The ruler did not thin out when zoomed far out with bar 1 moved.
+- Exporting one track showed no progress and could not be cancelled.
+- A custom scale with no notes was ignored without a message.
+
+### Security
+
+- A crafted project file could make rendering ask for many gigabytes of memory.
+  Track length is now capped.
+
+### Performance
+
+- Faster edits of large selections, Sound Editor renders and chord-grid drawing.
+
 ## 1.3.0 - 2026-12-08
 
 ### Added

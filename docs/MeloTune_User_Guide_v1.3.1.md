@@ -1,4 +1,4 @@
-# MeloTune User Guide v1.3.0
+# MeloTune User Guide v1.3.1
 
 ## Quick start
 
@@ -45,6 +45,7 @@ Right-click a track to change it. This re-detects notes and drops that track's n
 
 Formant, vibrato and drift need the Melodic or Polyphonic algorithm; glide, vol glide
 and fmt glide need Melodic. A glide needs a note that ends just before. On Polyphonic tracks, glue only rejoins notes that you split.
+Pasted copies glue only when they follow on in both the recording and the timeline.
 
 The panel on the right edits the same values numerically. Press **Enter** or click
 elsewhere to apply. With several notes selected, **Pitch** and **Start** move them
@@ -83,6 +84,8 @@ is selected.
   playhead's bar. *Audio: Stays where it is* moves only the grid and MIDI timing;
   *Stretches with the tempo* moves and stretches the notes with it.
 - **Set bar 1 at playhead:** lines the grid up with the music without moving the audio.
+  MIDI export keeps note times exact by giving the lead-in its own tempo, which can read
+  very high when bar 1 is only just after the start.
 - **Assign beat at playhead:** say which bar and beat you are hearing; the tempo leading
   to it is worked out. Repeat later in the song to follow a free performance.
 - **Auto Stretch track to tempo:** fits the active track, recorded at another tempo, to

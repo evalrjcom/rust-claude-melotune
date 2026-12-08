@@ -154,7 +154,9 @@ pub fn draw_editor(s: &State, w: &Widget) {
     if s.pitch_snap == Some(macros::Snap::ChordGrid) {
         for (i, c) in s.project.chords.iter().enumerate() {
             let from = s.x_of(x, c.time).max(x + KEY_W);
-            let end = s.project.chords.get(i + 1).map_or(s.project.duration(), |n| n.time);
+            // v1.3.1: the length is only worked out for the last chord; it was
+            // recomputed for every chord on every repaint.
+            let end = s.project.chords.get(i + 1).map_or_else(|| s.project.duration(), |n| n.time);
             let to = s.x_of(x, end).min(x + wd);
             if to > from {
                 for m in low.max(0)..=high.min(127) {
@@ -173,7 +175,9 @@ pub fn draw_editor(s: &State, w: &Widget) {
     let tempo = &s.project.tempo;
     let first = tempo.seconds_to_beat(s.scroll).floor().max(0.0) as i64;
     let last = tempo.seconds_to_beat(s.time_of(x, x + wd)).ceil() as i64;
-    let dense = s.pps * tempo.beat_to_seconds(1.0) < 14.0;
+    // v1.3.1: the width of one beat; with bar 1 moved the old figure included
+    // the lead-in and the ruler never thinned out.
+    let dense = s.pps * (tempo.beat_to_seconds(1.0) - tempo.beat_to_seconds(0.0)) < 14.0;
     draw::set_font(Font::Helvetica, 11);
     for beat in first..=last.min(first + 5000) {
         let (number, bar_start, _) = tempo.bar_at(beat);
@@ -463,7 +467,8 @@ fn push(s: &mut State, w: &Widget, send: &app::Sender<Msg>) {
         Tool::Timing | Tool::Main if mx >= x1 - edge => DragKind::RightEdge,
         _ => DragKind::Move,
     };
-    let originals = s.selection.iter().filter_map(|i| s.project.note(*i).cloned()).collect();
+    let chosen: Vec<u64> = s.selection.iter().copied().collect();
+    let originals = s.project.notes_in(&chosen).cloned().collect();
     s.drag = Drag::Notes {
         x: mx,
         y: my,

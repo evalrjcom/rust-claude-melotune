@@ -1007,3 +1007,293 @@ fn auto_stretch_fits_a_track_and_can_be_repeated() {
     p.stretch_track(9, 120.0);
     assert!((p.tracks[0].notes[1].start - source[1] / 2.0).abs() < 1e-9);
 }
+
+// ---- v1.3.1 audit ----
+
+#[test]
+fn moving_the_last_note_keeps_the_audio_after_it() {
+    let mut audio = two_notes();
+    let quiet = SR as usize / 2;
+    audio.samples.extend((0..quiet).map(|i| 0.05 * (i as f32 * 0.07).sin()));
+    let mut p = project_with(audio, Algorithm::Melodic);
+    let original = render::mix(&p).len();
+    let last = p.tracks[0].notes.iter().max_by_key(|n| n.src_start).unwrap().clone();
+    let tail = p.tracks[0].audio.samples.len() - last.src_end;
+    p.edit(&[last.id], |n| n.start += 1.0);
+    let out = render::mix(&p);
+    assert!(out.len() >= original + SR as usize - 2, "{} {original} {tail}", out.len());
+    assert_eq!(out.len(), (p.duration() * f64::from(SR)).round() as usize);
+    assert!(level_at(&out, (out.len() - 3000) as f64 / f64::from(SR)) > 0.01, "tail is heard");
+}
+
+#[test]
+fn a_copy_at_the_end_fades_out() {
+    let mut p = tone_project();
+    let id = p.tracks[0].notes[0].id;
+    let clip = p.copy_notes(&[id]);
+    p.paste(&clip, 5.0);
+    let out = render::mix(&p);
+    assert!(out[out.len() - 4..].iter().all(|v| v.abs() < 0.01), "{:?}", &out[out.len() - 4..]);
+}
+
+#[test]
+fn glides_with_nowhere_to_come_from_change_nothing() {
+    let mut p = tone_project();
+    let original = render::mix(&p);
+    let id = p.tracks[0].notes[0].id;
+    p.edit(&[id], |n| {
+        n.transition = 0.2;
+        n.formant_glide = 0.2;
+    });
+    assert_eq!(render::mix(&p), original);
+}
+
+#[test]
+fn assigning_a_later_beat_keeps_the_earlier_one() {
+    let mut m = music::TempoMap::constant(120.0);
+    m.assign(8.0, 4.8).unwrap();
+    m.assign(16.0, 8.8).unwrap();
+    assert!((m.beat_to_seconds(8.0) - 4.8).abs() < 1e-9, "{}", m.beat_to_seconds(8.0));
+    assert!((m.beat_to_seconds(16.0) - 8.8).abs() < 1e-9);
+    // A change already at the assigned beat survives.
+    let mut m = music::TempoMap::constant(120.0);
+    m.set(music::TempoPoint { beat: 8.0, bpm: 90.0, ramp: false });
+    m.assign(8.0, 5.0).unwrap();
+    assert!((m.beat_to_seconds(10.0) - 5.0 - 2.0 * 60.0 / 90.0).abs() < 1e-9);
+}
+
+#[test]
+fn stretching_past_the_timeline_changes_nothing() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let id = p.tracks[0].notes[1].id;
+    p.edit(&[id], |n| n.start = 3000.0);
+    let before = p.tracks[0].notes.clone();
+    assert!(!p.retime(music::TempoMap::constant(60.0)));
+    assert_eq!((&p.tracks[0].notes, &p.tempo), (&before, &music::TempoMap::constant(120.0)));
+    p.tempo = music::TempoMap::constant(20.0);
+    p.edit(&[id], |n| n.src_end = n.src_start + 44_100);
+    assert!(p.stretch_track(0, 400.0));
+}
+
+#[test]
+fn copies_follow_the_reference_pitch_and_glue_only_neighbours() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let ids: Vec<u64> = p.tracks[0].notes.iter().map(|n| n.id).collect();
+    let clip = p.copy_notes(&ids);
+    let was = p.note(ids[0]).unwrap().pitch;
+    p.a4 = 432.0;
+    let new = p.paste(&clip, 4.0);
+    let shifted = p.note(new[0]).unwrap().pitch;
+    assert!((shifted - was - 12.0 * (440.0f32 / 432.0).log2()).abs() < 1e-4);
+    // Move the second copy away: the two no longer join.
+    p.edit(&[new[1]], |n| n.start += 2.0);
+    assert!(!p.merge_with_next(new[0]));
+}
+
+#[test]
+fn an_empty_reference_track_quantizes_nothing() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    p.add_track(
+        "silence",
+        None,
+        wav::Audio { sample_rate: SR, samples: vec![0.0; 4410] },
+        Algorithm::Melodic,
+    )
+    .unwrap();
+    let ids: Vec<u64> = p.tracks[0].notes.iter().map(|n| n.id).collect();
+    let before = p.tracks[0].notes.clone();
+    macros::quantize_time(&mut p, &ids, 1, 1.0, Some(1));
+    assert_eq!(p.tracks[0].notes, before);
+}
+
+/// Small repeatable generator; no dependency needed.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % sides.max(1)
+    }
+
+    fn unit(&mut self) -> f64 {
+        self.roll(10_000) as f64 / 10_000.0
+    }
+}
+
+#[test]
+fn random_editing_never_breaks_rendering_or_saving() {
+    let dir = temp("random");
+    for (seed, algorithm) in [
+        (1u64, Algorithm::Melodic),
+        (2, Algorithm::Melodic),
+        (3, Algorithm::Polyphonic),
+        (4, Algorithm::Percussive),
+    ] {
+        let mut dice = Dice(seed * 0x9E37_79B9);
+        let mut p = project_with(two_notes(), algorithm);
+        let mut clip = p.copy_notes(&[]);
+        for step in 0..300 {
+            let live: Vec<u64> = p.tracks[0].notes.iter().filter(|n| n.live()).map(|n| n.id).collect();
+            let Some(&id) = live.get(dice.roll(live.len() as u64) as usize) else {
+                p.restore_deleted(0);
+                clip = p.copy_notes(&[]);
+                if p.tracks[0].notes.is_empty() {
+                    break;
+                }
+                continue;
+            };
+            let n = p.note(id).unwrap().clone();
+            let (x, y) = (dice.unit(), dice.unit());
+            match dice.roll(12) {
+                0 => {
+                    p.split_note(id, n.start + n.length * x);
+                }
+                1 => {
+                    p.merge_with_next(id);
+                }
+                2 => p.edit(&[id], |n| {
+                    if let Some(i) = n.add_handle(x as f32) {
+                        n.move_handle(i, y as f32);
+                    }
+                }),
+                3 => clip = p.copy_notes(&[id]),
+                4 => {
+                    if p.tracks[0].notes.len() < 60 {
+                        p.paste(&clip, x * 4.0);
+                    }
+                }
+                5 => p.delete_notes(&[id]),
+                6 => p.edit(&[id], |n| {
+                    n.start += x - 0.5;
+                    n.length *= 0.25 + y * 2.0;
+                }),
+                7 => p.edit(&[id], |n| {
+                    n.pitch += (x as f32 - 0.5) * 12.0;
+                    n.formant = (y as f32 - 0.5) * 12.0;
+                }),
+                8 => p.edit(&[id], |n| {
+                    n.transition = x as f32 * 0.3;
+                    n.level_glide = y as f32 * 0.3;
+                    n.formant_glide = x as f32 * 0.3;
+                    n.gain_db = (y as f32 - 0.5) * 20.0;
+                }),
+                9 => p.edit(&[id], |n| {
+                    n.fade_in = x as f32;
+                    n.fade_out = y as f32;
+                    n.muted = x < 0.2;
+                }),
+                10 => {
+                    p.retime(music::TempoMap::constant(60.0 + x * 180.0));
+                }
+                _ => p.restore_deleted(0),
+            }
+            // Handles stay ordered whatever was done to them.
+            for n in &p.tracks[0].notes {
+                assert!(n.handles.windows(2).all(|h| h[0].src < h[1].src && h[0].out < h[1].out));
+                assert!(n.src_start < n.src_end && n.length > 0.0, "step {step}");
+            }
+            if step % 50 == 49 {
+                let out = render::mix(&p);
+                assert!(out.iter().all(|v| v.is_finite() && v.abs() < 64.0), "seed {seed} step {step}");
+                assert_eq!(out.len(), (p.duration() * f64::from(SR)).round() as usize);
+                let path = dir.join(format!("{seed}.mtp"));
+                project::save(&mut p, &path).unwrap();
+                let q = project::load(&path).unwrap_or_else(|e| panic!("seed {seed} step {step}: {e}"));
+                assert_eq!(q.tracks[0].notes, p.tracks[0].notes, "seed {seed} step {step}");
+                assert!(midi::encode(&p).len() > 14);
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn damaged_project_files_are_refused_without_crashing() {
+    let dir = temp("damaged");
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let id = p.tracks[0].notes[0].id;
+    p.edit(&[id], |n| {
+        n.add_handle(0.4);
+        n.level_glide = 0.1;
+        n.attack = 0.5;
+    });
+    p.tempo.set_signature(4, 3);
+    p.tempo.set_offset(0.5);
+    p.scale.degrees = 3;
+    let path = dir.join("ok.mtp");
+    project::save(&mut p, &path).unwrap();
+    let good = std::fs::read_to_string(&path).unwrap();
+    let words = ["-1", "0", "nan", "inf", "1e308", "4294967296", "18446744073709551615", "x", ""];
+    let mut dice = Dice(7);
+    for _ in 0..400 {
+        let mut lines: Vec<String> = good.lines().map(String::from).collect();
+        let at = 1 + dice.roll(lines.len() as u64 - 1) as usize;
+        match dice.roll(4) {
+            0 => {
+                lines.remove(at);
+            }
+            1 => lines.insert(at, lines[dice.roll(lines.len() as u64) as usize].clone()),
+            _ => {
+                let mut parts: Vec<&str> = lines[at].split(' ').collect();
+                let k = dice.roll(parts.len() as u64) as usize;
+                parts[k] = words[dice.roll(words.len() as u64) as usize];
+                lines[at] = parts.join(" ");
+            }
+        }
+        let bad = dir.join("bad.mtp");
+        std::fs::write(&bad, lines.join("\n")).unwrap();
+        // Loading may succeed or fail; neither it nor what follows may panic.
+        if let Ok(q) = project::load(&bad) {
+            if q.duration() < 60.0 {
+                render::mix(&q);
+                midi::encode(&q);
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn midi_keeps_times_and_bar_lines_with_a_late_bar_one() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    p.tempo.set_offset(0.75);
+    let m = midi::encode(&p);
+    // Tempo track events: (tick, microseconds per beat).
+    let (mut at, mut tick, mut tempos) = (22usize, 0u32, Vec::new());
+    while m[at + 1] == 0xFF || m[at] >= 0x80 {
+        let mut delta = 0u32;
+        loop {
+            delta = (delta << 7) | u32::from(m[at] & 0x7F);
+            at += 1;
+            if m[at - 1] < 0x80 {
+                break;
+            }
+        }
+        tick += delta;
+        let (kind, len) = (m[at + 1], m[at + 2] as usize);
+        if kind == 0x2F {
+            break;
+        }
+        if kind == 0x51 {
+            let b = &m[at + 3..at + 6];
+            tempos.push((tick, u32::from_be_bytes([0, b[0], b[1], b[2]])));
+        }
+        at += 3 + len;
+    }
+    // One 4/4 bar of lead-in lasting 0.75 s, then the song's 120 BPM.
+    assert_eq!(tempos, vec![(0, 187_500), (1920, 500_000)]);
+}
+
+#[test]
+fn a_project_too_large_to_reopen_is_not_written() {
+    let dir = temp("toolarge");
+    let mut p = tone_project();
+    let note = p.tracks[0].notes[0].clone();
+    p.tracks[0].notes = vec![note; melotune::model::MAX_NOTES + 1];
+    let path = dir.join("big.mtp");
+    assert!(project::save(&mut p, &path).is_err());
+    assert!(!path.exists());
+    std::fs::remove_dir_all(dir).ok();
+}

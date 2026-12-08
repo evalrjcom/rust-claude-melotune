@@ -464,6 +464,18 @@ fn plain_clip(
     Clip { start: start as isize, pre: m.pre, data, ramp_in: m.ramp_in, ramp_out: m.ramp_out }
 }
 
+/// Whether pitch resynthesis would change anything. A glide with no note to
+/// come from, or from the same value, must leave the audio alone (v1.3.1).
+fn changes_pitch(note: &Note, prev: Option<&Note>) -> bool {
+    let plain = Note { transition: 0.0, formant_glide: 0.0, ..note.clone() };
+    let prev = prev.filter(|p| note.start - p.end() < 0.1);
+    plain.pitch_edited()
+        || prev.is_some_and(|p| {
+            (note.transition > 1e-4 && (p.pitch - note.pitch).abs() > 1e-4)
+                || (note.formant_glide > 1e-4 && (p.formant - note.formant).abs() > 1e-4)
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn note_clip(
     track: &Track,
@@ -509,7 +521,7 @@ fn note_clip(
     // v1.3.0: a deleted note is silence where it used to sound.
     let mut clip = if note.deleted {
         clip_of(vec![0.0; out_len + pre + post])
-    } else if periodic && note.pitch_edited() {
+    } else if periodic && note.pitch_edited() && changes_pitch(note, prev) {
         let prepared = prepared.get_or_insert_with(|| Prepared::new(audio, f0, src.hop, rate));
         let curve = target_curve(a, note, rate, a4);
         // The same curve as analysed, so the difference is the wanted change.
@@ -605,25 +617,24 @@ fn apply_sound(track: &Track, out: Vec<f32>, rate: u32, a4: f32) -> Vec<f32> {
         return out;
     }
     const N: usize = 4096;
+    const HOP: usize = 512;
     let sr = f64::from(rate);
     let bin_hz = rate as f32 / N as f32;
-    let mut cached = (usize::MAX, 0.0f32);
-    dsp::stft_filter(&out, N, 512, |center, k| {
-        if cached.0 != center {
-            // Harmonics follow the lowest note sounding at this frame.
-            let t = center as f64 / sr;
-            let low = track
-                .notes
-                .iter()
-                .filter(|n| !n.muted && n.live() && t >= n.start && t < n.end())
-                .map(|n| n.pitch)
-                .fold(f32::MAX, f32::min);
-            cached = (center, if low < f32::MAX { music::midi_to_hz(low, a4) } else { 0.0 });
-        }
+    // Harmonics follow the lowest note sounding at each frame. v1.3.1: worked
+    // out once per note, not by scanning every note for every frame.
+    let mut lowest = vec![f32::MAX; (out.len() + N / 2).div_ceil(HOP)];
+    for n in track.notes.iter().filter(|n| !n.muted && n.live()) {
+        let frame = |t: f64| ((t * sr / HOP as f64).ceil().max(0.0) as usize).min(lowest.len());
+        let (from, to) = (frame(n.start), frame(n.end()));
+        lowest[from..to].iter_mut().for_each(|v| *v = v.min(n.pitch));
+    }
+    dsp::stft_filter(&out, N, HOP, |center, k| {
+        let low = lowest.get(center / HOP).copied().unwrap_or(f32::MAX);
+        let base = if low < f32::MAX { music::midi_to_hz(low, a4) } else { 0.0 };
         let hz = k as f32 * bin_hz;
         let mut gain_db = track.sound.tilt_db * (hz.max(20.0) / 1000.0).log2();
-        if cached.1 > 0.0 {
-            let h = (hz / cached.1).round() as usize;
+        if base > 0.0 {
+            let h = (hz / base).round() as usize;
             if (1..=track.sound.harmonics_db.len()).contains(&h) {
                 gain_db += track.sound.harmonics_db[h - 1];
             }
@@ -638,14 +649,16 @@ pub fn render_track(track: &Track, rate: u32, a4: f32) -> Vec<f32> {
 }
 
 /// `render_track` counting one progress step per note; `None` when cancelled.
-fn render_track_with(track: &Track, rate: u32, a4: f32, monitor: &Monitor) -> Option<Vec<f32>> {
+/// `render_track` with progress; `None` when cancelled.
+pub fn render_track_with(track: &Track, rate: u32, a4: f32, monitor: &Monitor) -> Option<Vec<f32>> {
     let src = &track.audio.samples;
     if track.notes.iter().all(|n| !n.is_edited(rate)) {
         monitor.advance(track.notes.len());
         return Some(apply_sound(track, src.clone(), rate, a4));
     }
     let sr = f64::from(rate);
-    let len = track.notes.iter().map(|n| (n.end() * sr).ceil() as usize).fold(src.len(), usize::max);
+    // v1.3.1: one definition of the length, shared with `Project::duration`.
+    let len = track.rendered_len(rate);
     let xf = rate as usize / 200;
     let mut out = vec![0.0f32; len];
     let poly = track.algorithm == Algorithm::Polyphonic;
@@ -715,7 +728,8 @@ fn render_track_with(track: &Track, rate: u32, a4: f32, monitor: &Monitor) -> Op
         let mut gap = |from: usize, to: usize, start: f64, end: f64, pre: usize, post: usize| {
             if to > from && to <= src.len() && end > start {
                 let s = (start * sr).round().max(0.0) as usize;
-                let l = ((end - start) * sr).round() as usize;
+                // v1.3.1: never allocate beyond the capped track length.
+                let l = (((end - start) * sr).round() as usize).min(len.saturating_sub(s));
                 if l > 0 {
                     let margins = Margins::crossfade(pre, post);
                     place(&mut out, &plain_clip(src, from, to, s, l, margins, rate));
@@ -758,7 +772,12 @@ fn render_track_with(track: &Track, rate: u32, a4: f32, monitor: &Monitor) -> Op
         monitor.advance(1);
         let margins = Margins::crossfade(ramp, ramp);
         let prepared = sources.entry(n.voice).or_default();
-        place(&mut out, &note_clip(track, n, None, rate, a4, margins, prepared, &mut Vec::new()));
+        let mut clip = note_clip(track, n, None, rate, a4, margins, prepared, &mut Vec::new());
+        // v1.3.1: a copy of audio at the very start or end of the file has no
+        // margin to fade over, and started or stopped with a click.
+        clip.ramp_in = clip.ramp_in.max(ramp / 2);
+        clip.ramp_out = clip.ramp_out.max(ramp / 2);
+        place(&mut out, &clip);
     }
     Some(apply_sound(track, out, rate, a4))
 }
@@ -775,7 +794,9 @@ pub fn mix(project: &Project) -> Vec<f32> {
 
 /// `mix` that reports progress and returns `None` when cancelled (v1.1.0).
 pub fn mix_with(project: &Project, monitor: &Monitor) -> Option<Vec<f32>> {
-    monitor.stage("Rendering", project.tracks.iter().map(|t| t.notes.len()).sum());
+    // v1.3.1: muted tracks are not rendered, so they are not counted either.
+    let total = (0..project.tracks.len()).filter(|i| audible(project, *i));
+    monitor.stage("Rendering", total.map(|i| project.tracks[i].notes.len()).sum());
     let mut out: Vec<f32> = Vec::new();
     for (i, t) in project.tracks.iter().enumerate() {
         if !audible(project, i) {
