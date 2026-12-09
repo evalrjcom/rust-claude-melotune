@@ -79,8 +79,10 @@ is selected.
 - **Shift pitch by cents (Ctrl+4):** type a number; 100 cents is one semitone, negative
   is down. It moves the selected notes, or the whole active track if none are selected.
 
-**For natural-sounding correction:** set *Skip if within* to 15-25, keep drift low to
-moderate (30-60%), and leave vibrato alone. Fix only what sounds wrong.
+**Natural-sounding by default:** Correct Pitch opens with *Skip if within* 20 cents and
+drift 40%, so notes already close stay exactly as sung. For a harder sound set it to 0
+and raise drift. The command line keeps 0 and 50 unless you pass `--tolerance` and
+`--drift`.
 
 ## Song
 

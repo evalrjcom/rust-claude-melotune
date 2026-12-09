@@ -12,6 +12,8 @@
 
 ### Changed
 
+- Correct Pitch now opens with *Skip if within* 20 cents and drift 40% (was no skip
+  and 50%). The command line defaults are unchanged.
 - Pitch-corrected audio sounds different from 1.3.1 by design: breath is kept out of
   the pitch shifter, and corrections of joined notes meet gradually.
 

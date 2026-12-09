@@ -139,7 +139,8 @@ key ctrl+s
 wait_for "save after shift" title_clean
 [[ $(shown) == "58.00 62.40 " ]] || fail "shift by -30 cents: got $(shown)"
 
-# Correct Pitch with its defaults snaps to the nearest semitone.
+# Correct Pitch with its defaults: the note already in tune is not touched
+# (drift stays 1), the one 40 cents out is snapped with 40% drift correction.
 key ctrl+1
 sleep 0.5
 xdotool key Return
@@ -147,6 +148,8 @@ wait_for "correction to apply" title_has " *"
 key ctrl+s
 wait_for "save after correction" title_clean
 [[ $(shown) == "58.00 62.00 " ]] || fail "correct pitch: got $(shown)"
+drifts=$(awk '$1 == "note" { printf "%.2f ", $12 }' "$work/song.mtp")
+[[ $drifts == "1.00 0.60 " ]] || fail "correct pitch defaults: drift $drifts"
 corrected=$(pitches)
 
 # Key detection runs on a worker and must still apply its result, and the

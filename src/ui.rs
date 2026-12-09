@@ -832,14 +832,15 @@ impl App {
             "Correct Pitch macro",
             &[
                 Field::Slider { label: "Pitch center %", min: 0.0, max: 100.0, step: 1.0, value: 100.0 },
-                Field::Slider { label: "Pitch drift %", min: 0.0, max: 100.0, step: 1.0, value: 50.0 },
+                Field::Slider { label: "Pitch drift %", min: 0.0, max: 100.0, step: 1.0, value: 40.0 },
                 Field::Choice {
                     label: "Snap to",
                     options: ["Chromatic", "Scale", "Chord Grid"].map(String::from).to_vec(),
                     value: current,
                 },
-                // v1.4.0: good notes are left exactly as recorded.
-                Field::Number { label: "Skip if within (cents)", min: 0.0, max: 100.0, value: 0.0 },
+                // v1.4.0: good notes are left exactly as recorded. These defaults
+                // were chosen by ear to avoid an autotuned sound.
+                Field::Number { label: "Skip if within (cents)", min: 0.0, max: 100.0, value: 20.0 },
             ],
         ) else {
             return;
