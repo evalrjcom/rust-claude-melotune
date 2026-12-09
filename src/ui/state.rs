@@ -25,10 +25,15 @@ pub enum Tool {
     Sibilant,
     Attack,
     Split,
+    /// v1.3.0 tools follow, so the number keys keep their old meanings.
+    Handles,
+    LevelGlide,
+    FormantGlide,
+    Zoom,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 12] = [
+    pub const ALL: [Tool; 16] = [
         Tool::Main,
         Tool::Pitch,
         Tool::Modulation,
@@ -41,6 +46,10 @@ impl Tool {
         Tool::Sibilant,
         Tool::Attack,
         Tool::Split,
+        Tool::Handles,
+        Tool::LevelGlide,
+        Tool::FormantGlide,
+        Tool::Zoom,
     ];
 
     pub fn label(self) -> &'static str {
@@ -57,6 +66,10 @@ impl Tool {
             Tool::Sibilant => "Sibilant",
             Tool::Attack => "Attack",
             Tool::Split => "Split",
+            Tool::Handles => "Handles",
+            Tool::LevelGlide => "Vol glide",
+            Tool::FormantGlide => "Fmt glide",
+            Tool::Zoom => "Magnify",
         }
     }
 
@@ -76,6 +89,12 @@ impl Tool {
             Tool::Sibilant => "Drag down to de-ess, up to emphasise sibilants.",
             Tool::Attack => "Drag up for a harder attack, down for a softer one.",
             Tool::Split => "Click to separate a note. Double-click glues it to the next.",
+            Tool::Handles => {
+                "Drag inside a note to stretch one part and squeeze the other. Double-click a handle removes it."
+            }
+            Tool::LevelGlide => "Drag right to glide the level in from the previous note.",
+            Tool::FormantGlide => "Drag right to glide the formant in from the previous note.",
+            Tool::Zoom => "Drag a box to zoom into it. Click zooms in, Alt-click out, double-click fits.",
         }
     }
 }
@@ -110,9 +129,36 @@ pub enum Drag {
     Loop {
         from: f64,
     },
+    /// Dragging one time handle of one note.
+    Handle {
+        id: u64,
+        index: usize,
+        x: i32,
+        /// Handle position when it was grabbed.
+        from: f32,
+        before: Box<Project>,
+    },
+    /// Magnify tool box.
+    Zoom {
+        x: i32,
+        y: i32,
+        to_x: i32,
+        to_y: i32,
+    },
+}
+
+/// The take being recorded, as shown in the editor (v1.4.0).
+#[derive(Default)]
+pub struct LiveTake {
+    pub notes: Vec<melotune::analysis::LiveNote>,
+    /// Pitch frames received and their length in seconds.
+    pub frames: usize,
+    pub hop: f64,
+    pub seconds: f64,
 }
 
 pub struct State {
+    pub take: Option<LiveTake>,
     pub project: Project,
     pub history: History,
     pub selection: HashSet<u64>,
@@ -143,6 +189,7 @@ pub struct State {
 impl State {
     pub fn new() -> State {
         State {
+            take: None,
             project: Project::default(),
             history: History::default(),
             selection: HashSet::new(),
@@ -182,8 +229,12 @@ impl State {
 
     /// Drops selections and indices that no longer exist.
     pub fn prune(&mut self) {
-        let alive: HashSet<u64> =
-            self.project.tracks.iter().flat_map(|t| t.notes.iter().map(|n| n.id)).collect();
+        let alive: HashSet<u64> = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|t| t.notes.iter().filter(|n| n.live()).map(|n| n.id))
+            .collect();
         self.selection.retain(|id| alive.contains(id));
         self.active = self.active.min(self.project.tracks.len().saturating_sub(1));
     }
@@ -196,14 +247,15 @@ impl State {
         self.project
             .tracks
             .get(self.active)
-            .map(|t| t.notes.iter().map(|n| n.id).collect())
+            .map(|t| t.notes.iter().filter(|n| n.live()).map(|n| n.id).collect())
             .unwrap_or_default()
     }
 
     /// Frames all notes of the visible tracks inside a `w` x `h` editor.
     pub fn fit(&mut self, w: i32, h: i32) {
         let (mut lo, mut hi) = (127.0f32, 0.0f32);
-        for n in self.project.tracks.iter().filter(|t| t.visible).flat_map(|t| &t.notes) {
+        let visible = self.project.tracks.iter().filter(|t| t.visible).flat_map(|t| &t.notes);
+        for n in visible.filter(|n| n.live()) {
             lo = lo.min(n.pitch);
             hi = hi.max(n.pitch);
         }
@@ -216,6 +268,28 @@ impl State {
         let secs = self.project.duration().max(4.0);
         self.pps = (f64::from((w - KEY_W).max(50)) / (secs * 1.02)).clamp(10.0, 1500.0);
         self.scroll = 0.0;
+    }
+
+    /// Magnify (v1.3.0): shows the box from (`t0`, `hi`) to (`t1`, `lo`) in a
+    /// `w` x `h` editor.
+    pub fn zoom_to(&mut self, (t0, t1): (f64, f64), (lo, hi): (f32, f32), w: i32, h: i32) {
+        let width = f64::from((w - KEY_W).max(50));
+        let height = f64::from((h - RULER_H - CHORD_H).max(50));
+        self.pps = (width / (t1 - t0).max(0.001)).clamp(5.0, 3000.0);
+        self.row = (height / f64::from(hi - lo).max(0.5)).clamp(5.0, 60.0);
+        // Centred on the box, also when a zoom limit stops short of filling it.
+        self.scroll = ((t0 + t1 - width / self.pps) / 2.0).max(0.0);
+        let rows = (height / self.row) as f32;
+        self.top = ((lo + hi + rows) / 2.0).clamp(12.0, 127.0);
+    }
+
+    /// One zoom step keeping the point under (`x`, `y`) still.
+    pub fn zoom_step(&mut self, factor: f64, left: i32, top: i32, x: i32, y: i32) {
+        let (t, p) = (self.time_of(left, x), self.pitch_of(top, y));
+        self.pps = (self.pps * factor).clamp(5.0, 3000.0);
+        self.row = (self.row * factor.sqrt()).clamp(5.0, 60.0);
+        self.scroll = (t - f64::from(x - left - KEY_W) / self.pps).max(0.0);
+        self.top = (p + (f64::from(y - top - RULER_H - CHORD_H) / self.row) as f32).clamp(12.0, 127.0);
     }
 
     pub fn x_of(&self, left: i32, t: f64) -> i32 {

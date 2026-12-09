@@ -1,10 +1,14 @@
-//! MeloTune v1.2.2 - note-based pitch and time editor (Rust + FLTK).
-//! File: src/melotune_v1.2.2.rs
+//! MeloTune v1.4.0 - note-based pitch and time editor (Rust + FLTK).
+//! File: src/melotune_v1.4.0.rs
 //!
 //! Usage: melotune [project.mtp | audio.wav ...]   open the editor
 //!        melotune --help                          headless commands
 //!
 //! Changelog: see CHANGELOG.md.
+//!   1.4.0  Live playback of edits, render cache, cents shift, live take view.
+//!   1.3.0  Time handles, copy/paste, custom scales, Auto Stretch, shortcuts, macOS.
+//!   1.3.1  Audit fixes: release tails, tempo assignment, MIDI timing, save limits.
+//!   1.2.3  Clean pitch correction: grains stay in step with the waveform.
 //!   1.2.2  Space plays after using a menu or button.
 //!   1.2.1  Windows recording asks for a larger capture buffer.
 //!   1.2.0  Microphone and audio interface selection, level meter, device checks.
@@ -26,11 +30,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const HELP: &str = "MeloTune v1.2.2
+const HELP: &str = "MeloTune v1.4.0
   melotune [project.mtp | audio.wav ...]   open the editor
   melotune --demo                          open the built-in demo session
   melotune analyze <in.wav> [--alg NAME]   list detected notes
   melotune tune <in.wav> <out.wav> [--key C:major] [--center 100] [--drift 50]
+                [--tolerance 0] [--shift 0]   (cents)
   melotune midi <in.wav> <out.mid> [--alg NAME]
   melotune --version
 NAME: melodic | polyphonic | percussive | percussive-pitched | universal";
@@ -133,11 +138,17 @@ fn command(name: &str, raw: &[OsString]) -> Result<(), String> {
             }
         }
         "tune" => {
-            let args = Args::parse(raw, &["--key", "--center", "--drift"])?;
+            let args = Args::parse(raw, &["--key", "--center", "--drift", "--tolerance", "--shift"])?;
             let [input, output] = args.files("tune <in.wav> <out.wav>")?;
             refuse_overwrite(input, output)?;
             // Check every option before the slow analysis starts.
             let (center, drift) = (args.percent("--center", 100.0)?, args.percent("--drift", 50.0)?);
+            let number = |name: &str, limit: f32| -> Result<f32, String> {
+                let v = args.option(name).unwrap_or("0").parse::<f32>();
+                v.ok().filter(|v| v.abs() <= limit).ok_or(format!("{name} must be within {limit} cents"))
+            };
+            // v1.4.0
+            let (tolerance, shift) = (number("--tolerance", 100.0)?, number("--shift", 2400.0)?);
             let mut p = load(input, Algorithm::Melodic)?;
             let snap = match args.option("--key") {
                 Some(key) => {
@@ -148,6 +159,8 @@ fn command(name: &str, raw: &[OsString]) -> Result<(), String> {
                         .ok_or(format!("unknown root '{root}'"))? as u8;
                     p.scale.kind = ScaleKind::ALL
                         .into_iter()
+                        // A custom scale is defined in the editor, not by name.
+                        .filter(|k| *k != ScaleKind::Custom)
                         .find(|k| k.name().to_lowercase().replace(' ', "-") == kind.to_lowercase())
                         .ok_or(format!("unknown scale '{kind}'"))?;
                     Snap::Scale
@@ -155,10 +168,11 @@ fn command(name: &str, raw: &[OsString]) -> Result<(), String> {
                 None => Snap::Chromatic,
             };
             let ids: Vec<u64> = p.tracks[0].notes.iter().map(|n| n.id).collect();
-            macros::correct_pitch(&mut p, &ids, center, drift, snap);
+            let fixed = macros::correct_pitch_beyond(&mut p, &ids, center, drift, snap, tolerance);
+            macros::shift_cents(&mut p, &ids, shift);
             let out = wav::Audio { sample_rate: p.sample_rate, samples: render::mix(&p) };
             wav::write(output, &out, wav::Depth::Pcm24).map_err(|e| format!("{}: {e}", output.display()))?;
-            emit(format_args!("tuned {} notes -> {}", ids.len(), output.display()))?;
+            emit(format_args!("tuned {fixed} of {} notes -> {}", ids.len(), output.display()))?;
         }
         _ => {
             let args = Args::parse(raw, &["--alg"])?;

@@ -1,5 +1,98 @@
 # Changelog
 
+## 1.4.0 - 2026-12-08
+
+### Added
+
+- Edits are heard while playback runs; only what changed is rendered again.
+- **Shift pitch by cents** (Ctrl+4, CLI `--shift`).
+- **Skip if within (cents)** in Correct Pitch (CLI `--tolerance`).
+- While recording, notes and a moving playhead are shown.
+- Automated tests of the real window.
+
+### Changed
+
+- Correct Pitch now opens with *Skip if within* 20 cents and drift 40% (was no skip
+  and 50%). The command line defaults are unchanged.
+- Pitch-corrected audio sounds different from 1.3.1 by design: breath is kept out of
+  the pitch shifter, and corrections of joined notes meet gradually.
+
+### Performance
+
+- Rendered notes and tracks are cached for playback and export.
+- Saving and key, chord and tempo detection no longer freeze the window.
+- Undo stores only the notes that changed.
+
+### Fixed
+
+- Keyboard shortcuts could stop working after a background job.
+- Playing a backing track while recording scrolled the take's notes off screen.
+- Switching Loop on or off during playback was ignored until the next start.
+- Correct Pitch could push two back-to-back notes sung at the same pitch a semitone
+  apart.
+
+## 1.3.1 - 2026-12-08
+
+### Fixed
+
+- Moving or stretching the last note cut off the release or reverb after it.
+- A copy pasted from the very start or end of a file could click.
+- A glide with no previous note to come from still reprocessed the audio.
+- **Assign beat** moved a beat assigned earlier, and deleted a tempo change at
+  the assigned beat.
+- MIDI export with a moved bar 1 had shifted note times.
+- Changing only the time signature inside a tempo ramp bent the ramp; the tempo
+  boxes lowered tempos above 300 BPM and bars over 12 beats on OK.
+- Stretching beyond the timeline piled notes up; it is now refused.
+- Pasting after changing A4 gave the wrong pitch, and on Polyphonic tracks could
+  make a project that would not reopen.
+- Gluing could join unrelated pasted copies.
+- A project with too many notes could be saved but not opened.
+- Quantizing to an empty reference track quantized to the tempo grid instead.
+- The ruler did not thin out when zoomed far out with bar 1 moved.
+- Exporting one track showed no progress and could not be cancelled.
+- A custom scale with no notes was ignored without a message.
+
+### Security
+
+- A crafted project file could make rendering ask for many gigabytes of memory.
+  Track length is now capped.
+
+### Performance
+
+- Faster edits of large selections, Sound Editor renders and chord-grid drawing.
+
+## 1.3.0 - 2026-12-08
+
+### Added
+
+- **Handles** tool: stretch one part of a note and squeeze the rest.
+- Copy, cut, paste and delete notes; **Edit > Restore deleted notes**.
+- **Vol glide** and **Fmt glide**: level and formant arrive from the previous note.
+- **Song > Custom scale**: choose the notes and their tuning in cents.
+- Time signature changes at any bar.
+- **Set bar 1 at playhead**, **Assign beat at playhead**, **Auto Stretch track to
+  tempo**, and an option to stretch the audio when the tempo is edited.
+- **Help > Commands and shortcuts** (F1): search, run and rebind any command.
+- Press Space twice quickly to return to the first note.
+- **Magnify** tool.
+- macOS app (Apple silicon and Intel).
+
+### Changed
+
+- Tools have their own toolbar row, with a **Tools** menu.
+- **Detect tempo** keeps time signatures and the position of bar 1.
+- On macOS, Command takes the place of Ctrl.
+- Projects that use the new features cannot be opened by older versions.
+
+## 1.2.3 - 2026-12-08
+
+### Fixed
+
+- Correct Pitch and other pitch edits could add clicks, pops and static. The pitch
+  shifter lost step with the waveform; it now follows every cycle, so an edited note
+  stays close to the original sound.
+
 ## 1.2.2 - 2026-12-08
 
 ### Fixed

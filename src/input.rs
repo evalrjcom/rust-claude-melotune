@@ -161,6 +161,12 @@ impl Collector {
         self.frames >= self.limit
     }
 
+    /// The strongest input from frame `from` onwards, for the live view (v1.4.0).
+    pub fn since(&self, from: usize) -> &[f32] {
+        let best = self.inputs.iter().max_by(|a, b| a.2.total_cmp(&b.2));
+        best.map_or(&[], |c| &c.1[from.min(c.1.len())..])
+    }
+
     /// `queued` holds whole frames of `width` values.
     pub fn add(&mut self, queued: &[f32]) {
         for frame in queued.chunks_exact(self.width) {

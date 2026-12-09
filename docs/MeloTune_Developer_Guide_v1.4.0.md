@@ -1,13 +1,14 @@
-# MeloTune Developer Guide v1.2.2
+# MeloTune Developer Guide v1.4.0
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `src/melotune_v1.2.2.rs` | Binary entry point and CLI |
+| `src/melotune_v1.4.0.rs` | Binary entry point and CLI |
 | `src/lib.rs` | Headless core |
 | `src/analysis.rs` | YIN, segmentation, onsets, multi-pitch separation, tempo, chords |
 | `src/render.rs` | PSOLA / WSOLA resynthesis, Sound Editor filter, mix |
+| `src/live.rs`, `src/ui/playback.rs` | Swappable playback buffer; following edits while playing |
 | `src/dsp.rs` | FFT, STFT, WSOLA, resampler |
 | `src/model.rs` | Project, notes, undo |
 | `src/progress.rs` | Progress, cancel and the thread-splitting `parallel_map` |
@@ -15,7 +16,8 @@
 | `src/recovery.rs`, `src/ui/autosave.rs` | Recovery folders; when to autosave and restore |
 | `src/input.rs` | Channel picking, meter, take checks, saved input, device names |
 | `src/ui/audio.rs`, `src/ui/input_ui.rs` | cpal streams; Audio input window and meter |
-| `src/music.rs` | Scales, tunings, chords, tempo map |
+| `src/music.rs` | Scales, tunings, chords, tempo and signature map |
+| `src/shortcuts.rs`, `src/ui/commands.rs` | Key bindings and `shortcuts.cfg`; command list and custom scale windows |
 | `src/macros.rs`, `midi.rs`, `wav.rs`, `project.rs`, `demo.rs` | As named |
 | `src/ui.rs`, `src/ui/` | FLTK window, editor widget, dialogs, cpal audio |
 
@@ -37,13 +39,79 @@ Dependencies are only `fltk` and `cpal`.
 - File writes go through `project::atomic_write`.
 - Untrusted input (WAV, `.mtp`) is size-limited, range-checked and finite-checked.
 
+## Notes, copies and time (v1.3.0)
+
+- Original notes partition their source, and the audio between them follows them. So a
+  deleted original stays as a silent note (`deleted`), and a copy (`pasted`) is left out
+  of that tiling and added on top.
+- `Note::handles` is a rising piecewise-linear map between source and note position
+  (`src_fraction` / `out_fraction`). A handle that has not moved changes nothing.
+- `TempoMap` holds tempo points, signature changes and the time of beat 0.
+  `Project::retime` keeps musical positions; assigning `Project::tempo` leaves audio put.
+- New `.mtp` lines (`handles`, `glides`, `flags`, `custom`, `signature`, `offset`) are
+  written only when used.
+- `shortcuts.cfg` sits in `recovery::data_dir()`; unreadable entries are ignored.
+
+## macOS
+
+CI builds both Apple targets, joins them with `lipo`, signs ad hoc and zips
+`MeloTune.app` (`tools/package_macos.sh`). It runs the tests and checks that the demo
+window stays open for 20 s. Not notarised. The runner is Intel (`macos-15-intel`, retired
+by GitHub in 2027), so the Apple-silicon half is built but never run in CI.
+
 ## Threads
 
 The UI thread owns all state. Loading, analysis, export and playback rendering run on a
 worker that receives a cheap `Project` clone (audio is `Arc`) and posts a `Job` back.
 Editing is disabled while a worker runs; each job gets a fresh `Monitor`.
-Recording adds a collector thread, and autosave writes on a short-lived thread. Never hold a `RefCell` borrow across a
+Saving and key, chord and tempo detection also use a worker and return a closure
+(`Job::Apply`) to run on the UI thread.
+Recording adds a collector thread, which also tracks pitch for the live view, and
+autosave writes on a short-lived thread. Never hold a `RefCell` borrow across a
 dialog: dialogs run a nested event loop that redraws.
+
+## Pitch shifting
+
+PSOLA in `render.rs`. What keeps it clean:
+
+- `pitch_marks` follows each voiced stretch by waveform likeness, over the whole
+  source, so marks sit at the same point of every cycle and all notes agree on them.
+  Picking each cycle's highest sample made marks jump between peaks.
+- Grain spacing is the source cycle divided by the wanted ratio, and a voiced stretch
+  starts on a source mark, so a near-zero edit rebuilds the original.
+- The shift is the difference between the wanted and analysed pitch curves.
+- A note continues the previous note's grain positions across their crossfade.
+- Unvoiced holes of up to 30 ms are bridged.
+- Breath (the noisy part above 3.5 kHz) is set aside before shifting and added back
+  at its source time, so it does not turn into a buzz.
+- Where two joined notes are corrected by different amounts, the correction ramps
+  across the join (45 ms each side) instead of stepping.
+
+## Render cache and live playback (v1.4.0)
+
+`render::RenderCache` keeps, per source, the analysis for shifting, each note's clip
+and the finished track. A clip is reused only if the note, both neighbours, its
+margins and the grain positions it started from are all equal, so cached output is
+bit-identical to a fresh render (tested with random edits). Entries are found by the
+audio `Arc`, held weakly. The cache and the two playback buffers cost several times
+the audio's size in memory.
+
+While playing, `ui/playback.rs` renders a changed project on its own thread and
+publishes it to `live::Swap`, which cross-fades the callback to it without locks.
+A song that outgrows the reserved space restarts at the playhead.
+
+Undo keeps one copy of each unchanged note, shared between steps.
+
+## Window tests
+
+`tools/gui_test.sh target/release/melotune` drives the real window under Xvfb with
+xdotool and checks saved files and the title. CI runs it on Linux. It covers editing,
+saving, undo/redo, shift by cents, Correct Pitch, key detection and reopening.
+
+`tools/gui_audio_test.sh` does the same for sound, on a private PulseAudio card: an
+edit heard during playback, Loop switched while playing, and recording over a backing
+track. It also needs `pulseaudio`, `pulseaudio-utils`, `libasound2-plugins` and
+ImageMagick. Real hardware is still untested.
 
 ## Recording
 
@@ -97,6 +165,25 @@ takes the version from `Cargo.toml` and the notes from that version's `CHANGELOG
 section, uploads to a draft, then publishes. A version that is already published is
 left alone, so ordinary merges release nothing. Binary names follow the version.
 
+## Audit notes (v1.4.0)
+
+- On a sung recording (Vocadito 10, CC BY 4.0, not in this repository) pitch
+  detection agreed with librosa's pYIN to a median 6 cents with no octave errors.
+  It showed Correct Pitch splitting one held pitch across two semitones; fixed.
+- A single singer-wide tuning offset was tried on it and rejected: low and high notes
+  were off in different directions, so the offset moved a good note to the wrong one.
+- Found by the window test: a background job left the keyboard in an inspector text
+  box, so Ctrl+Z and the arrows did nothing afterwards. Focus now returns to the editor.
+- Cancel during detection applied the result anyway; it now changes nothing.
+
+## Audit notes (v1.3.1)
+
+Fixes are listed in `CHANGELOG.md` and marked `// v1.3.1:`. Library fixes have tests at
+the end of `tests/core.rs`, with seeded random editing (render, save, reload) and damaged
+project files. GUI fixes have no automated test. `Track::rendered_len` is the single
+definition of a track's length; it is capped, which bounds but does not remove the memory
+a crafted project can ask for.
+
 ## Audit notes (v1.0.1)
 
 Fixes are listed in `CHANGELOG.md` and marked `// v1.0.1:` in the code. The main
@@ -107,7 +194,7 @@ and the `rate` line check.
 Open items:
 
 - The GUI, recording and autosave timing have no automated test.
-- Exporting a single track and some per-note work cannot be cancelled mid-way.
+- Some per-note work cannot be cancelled mid-way.
 - Tempo, key and chord detection and project save run on the UI thread.
 - Undo snapshots copy all note lists (100 steps).
 - Polyphonic detection is capped at 4000 notes per track.

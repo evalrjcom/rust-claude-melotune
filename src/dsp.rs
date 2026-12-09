@@ -148,11 +148,17 @@ pub fn sample_at(x: &[f32], pos: f64) -> f32 {
 
 /// WSOLA time stretch of `x` to exactly `out_len` samples, preserving pitch.
 pub fn wsola(x: &[f32], out_len: usize, rate: u32) -> Vec<f32> {
-    if x.is_empty() || out_len == 0 {
-        return vec![0.0; out_len];
-    }
     if x.len() == out_len {
         return x.to_vec();
+    }
+    let ratio = x.len() as f64 / out_len.max(1) as f64;
+    wsola_map(x, out_len, rate, |pos| (pos as f64 * ratio) as usize)
+}
+
+/// WSOLA following any rising map from output to input position (v1.3.0).
+pub fn wsola_map(x: &[f32], out_len: usize, rate: u32, source: impl Fn(usize) -> usize) -> Vec<f32> {
+    if x.is_empty() || out_len == 0 {
+        return vec![0.0; out_len];
     }
     let n = ((rate as usize / 40).max(64) & !1).min((x.len() & !1).max(2));
     let hop = (n / 2).max(1);
@@ -160,12 +166,11 @@ pub fn wsola(x: &[f32], out_len: usize, rate: u32) -> Vec<f32> {
     let window = hann(n);
     let mut out = vec![0.0f32; out_len + n];
     let mut norm = vec![0.0f32; out_len + n];
-    let ratio = x.len() as f64 / out_len as f64;
     let max_start = x.len().saturating_sub(n);
     let mut expected = 0usize;
     let mut pos = 0usize;
     while pos < out_len {
-        let ideal = ((pos as f64 * ratio) as usize).min(max_start);
+        let ideal = source(pos).min(max_start);
         let mut best = ideal;
         if pos > 0 && search > 0 {
             // Pick the offset that best continues the previous grain.

@@ -38,8 +38,29 @@ fn chunk(mut events: Vec<(u32, u8, Vec<u8>)>) -> Vec<u8> {
 }
 
 pub fn encode(project: &Project) -> Vec<u8> {
-    let tick = |seconds: f64| (project.tempo.seconds_to_beat(seconds) * PPQ).round().max(0.0) as u32;
+    // With bar 1 later than the start, a lead-in of whole bars holds the
+    // earlier notes. v1.3.1: it has a tempo of its own that makes it last
+    // exactly as long as the audio before bar 1, so both the bar lines and the
+    // note times are right (they used to be shifted).
+    let offset = project.tempo.offset().max(0.0);
+    let bar = f64::from(project.tempo.signatures()[0].1);
+    let lead = ((-project.tempo.seconds_to_beat(0.0)).max(0.0) / bar).ceil() * bar;
+    let tick = |seconds: f64| {
+        let beat = if lead > 0.0 && seconds < offset {
+            seconds.max(0.0) / offset * lead
+        } else {
+            lead + project.tempo.seconds_to_beat(seconds)
+        };
+        (beat * PPQ).round().max(0.0) as u32
+    };
+    let set_tempo = |at: f64, us: f64| {
+        let b = (us.round().clamp(1.0, f64::from(0x00FF_FFFF_u32)) as u32).to_be_bytes();
+        ((at * PPQ) as u32, 0, vec![0xFF, 0x51, 0x03, b[1], b[2], b[3]])
+    };
     let mut tempo = Vec::new();
+    if lead > 0.0 {
+        tempo.push(set_tempo(0.0, offset / lead * 1_000_000.0));
+    }
     let beats = project.tempo.points();
     for (i, p) in beats.iter().enumerate() {
         // Ramps are approximated with one tempo event per beat.
@@ -52,12 +73,14 @@ pub fn encode(project: &Project) -> Vec<u8> {
             }
         }
         for (beat, bpm) in list {
-            let us = (60_000_000.0 / bpm).round() as u32;
-            let b = us.to_be_bytes();
-            tempo.push(((beat * PPQ) as u32, 0, vec![0xFF, 0x51, 0x03, b[1], b[2], b[3]]));
+            tempo.push(set_tempo(beat + lead, 60_000_000.0 / bpm));
         }
     }
-    tempo.push((0, 0, vec![0xFF, 0x58, 0x04, project.tempo.beats_per_bar.clamp(1, 32) as u8, 2, 24, 8]));
+    for (beat, beats) in project.tempo.signatures() {
+        let at = if *beat == 0 { 0.0 } else { f64::from(*beat) + lead };
+        let bytes = vec![0xFF, 0x58, 0x04, (*beats).clamp(1, 32) as u8, 2, 24, 8];
+        tempo.push(((at * PPQ) as u32, 0, bytes));
+    }
     let mut chunks = vec![chunk(tempo)];
     for (i, t) in project.tracks.iter().enumerate() {
         // Channel 10 is reserved for drums.
@@ -74,7 +97,7 @@ pub fn encode(project: &Project) -> Vec<u8> {
         name.extend_from_slice(label);
         let mut events = vec![(0, 0, name)];
         let mut played: Vec<(u8, u32, u32, u8)> = Vec::new();
-        for n in t.notes.iter().filter(|n| !n.muted) {
+        for n in t.notes.iter().filter(|n| !n.muted && n.live()) {
             let key = if drums { 38 } else { n.pitch.round().clamp(0.0, 127.0) as u8 };
             let velocity =
                 (127.0 + 2.0 * (20.0 * n.rms.max(1e-5).log10() + n.gain_db)).clamp(1.0, 127.0) as u8;

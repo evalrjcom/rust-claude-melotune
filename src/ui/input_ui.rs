@@ -1,6 +1,7 @@
 //! Choosing the recording input, and the level meter (v1.2.0).
 
 use super::audio::{self, Recorder, StartError};
+use super::state::{LiveTake, CHORD_H, KEY_W, RULER_H};
 use super::{alert, confirm, dialogs, App};
 use fltk::{app, button, enums::Align, enums::Color, frame, menu, misc, prelude::*, window};
 use melotune::input::{ChannelPick, Meter, Settings};
@@ -113,6 +114,49 @@ impl App {
                 self.meter.draw(&r.meter, &mut self.progress, &lead);
             }
         }
+    }
+
+    /// v1.4.0: draws the notes of a running take and moves the playhead.
+    pub(super) fn show_take(&mut self) {
+        let Some(r) = &self.recorder else {
+            let mut s = self.state.borrow_mut();
+            if s.take.take().is_some() {
+                s.playhead = 0.0;
+                drop(s);
+                self.editor.redraw();
+            }
+            return;
+        };
+        let mut s = self.state.borrow_mut();
+        let s = &mut *s;
+        let hop = melotune::analysis::hop_size(r.rate) as f64 / f64::from(r.rate.max(1));
+        if s.take.is_none() {
+            s.scroll = 0.0;
+            // An empty project is zoomed far out; get close enough to read.
+            if s.project.tracks.is_empty() {
+                (s.pps, s.row) = (110.0, 18.0);
+            }
+        }
+        let take = s.take.get_or_insert_with(LiveTake::default);
+        let fresh = r.pitches_since(take.frames);
+        let first_note = take.notes.is_empty();
+        melotune::analysis::grow_live_notes(&mut take.notes, take.frames, &fresh, s.project.a4);
+        take.frames += fresh.len();
+        take.hop = hop;
+        take.seconds = r.seconds();
+        s.playhead = take.seconds;
+        let visible = f64::from((self.editor.w() - KEY_W).max(1)) / s.pps;
+        if s.playhead > s.scroll + visible * 0.9 {
+            s.scroll = (s.playhead - visible * 0.5).max(0.0);
+        }
+        // Bring the singer's range into view.
+        if let Some(n) = take.notes.last() {
+            let rows = (f64::from(self.editor.h() - RULER_H - CHORD_H) / s.row) as f32;
+            if first_note || n.2 > s.top - 1.0 || n.2 < s.top - rows + 1.0 {
+                s.top = (n.2 + rows / 2.0).clamp(12.0, 127.0);
+            }
+        }
+        self.editor.redraw();
     }
 
     pub(super) fn hide_meter(&mut self) {

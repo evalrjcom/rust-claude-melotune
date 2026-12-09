@@ -1,19 +1,18 @@
 //! Project files (`.mtp`): a line-based text format. Audio is referenced by
 //! path and re-analysed on load; only the edits are stored.
 
-use crate::model::{resample_to, Algorithm, Note, Project, MAX_TRACKS};
-use crate::music::{Chord, ChordQuality, ScaleKind, TempoMap, TempoPoint, Tuning};
+use crate::model::{resample_to, Algorithm, Handle, Note, Project, MAX_HANDLES, MAX_NOTES, MAX_TRACKS};
+use crate::music::{Chord, ChordQuality, Scale, ScaleKind, TempoMap, TempoPoint, Tuning};
 use crate::progress::Monitor;
 use crate::wav;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::str::SplitAsciiWhitespace;
 
 const MAGIC: &str = "MELOTUNE 1";
-const MAX_PROJECT_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_NOTES: usize = 100_000;
+// v1.3.1: room for MAX_NOTES notes; 16 MiB could be too small for them.
+const MAX_PROJECT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Writes through an exclusively-created temporary file, then renames over the
 /// destination. The destination is untouched if anything fails.
@@ -70,6 +69,12 @@ pub fn guard_source(project: &Project, path: &Path) -> io::Result<()> {
 /// get one written next to the project first.
 pub fn save(project: &mut Project, path: &Path) -> io::Result<()> {
     guard_source(project, path)?;
+    // v1.3.1: never write a project that the loader would refuse to open.
+    if project.tracks.iter().map(|t| t.notes.len()).sum::<usize>() > MAX_NOTES {
+        return Err(io::Error::other(format!(
+            "more than {MAX_NOTES} notes; delete pasted copies or remove a track"
+        )));
+    }
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
@@ -101,7 +106,23 @@ pub fn save(project: &mut Project, path: &Path) -> io::Result<()> {
     let kind = ScaleKind::ALL.iter().position(|k| *k == sc.kind).unwrap_or(0);
     let tuning = Tuning::ALL.iter().position(|k| *k == sc.tuning).unwrap_or(0);
     let _ = writeln!(s, "scale {} {kind} {tuning}", sc.root);
-    let _ = writeln!(s, "meter {}", project.tempo.beats_per_bar);
+    // Kept even while a preset is selected, so "Custom" brings it back.
+    let plain = Scale::default();
+    if sc.kind == ScaleKind::Custom || (sc.degrees, sc.offsets) != (plain.degrees, plain.offsets) {
+        let _ = write!(s, "custom {}", sc.degrees);
+        for c in sc.offsets {
+            let _ = write!(s, " {c}");
+        }
+        s.push('\n');
+    }
+    let signatures = project.tempo.signatures();
+    let _ = writeln!(s, "meter {}", signatures[0].1);
+    for (beat, beats) in &signatures[1..] {
+        let _ = writeln!(s, "signature {beat} {beats}");
+    }
+    if project.tempo.offset() != 0.0 {
+        let _ = writeln!(s, "offset {}", project.tempo.offset());
+    }
     for p in project.tempo.points() {
         let _ = writeln!(s, "tempo {} {} {}", p.beat, p.bpm, u8::from(p.ramp));
     }
@@ -160,13 +181,28 @@ pub fn save(project: &mut Project, path: &Path) -> io::Result<()> {
             if n.attack != 0.0 {
                 let _ = writeln!(s, "attack {}", n.attack);
             }
+            // v1.3.0: written only when used, so plain projects stay readable
+            // by earlier versions.
+            if !n.handles.is_empty() {
+                s.push_str("handles");
+                for h in &n.handles {
+                    let _ = write!(s, " {} {}", h.src, h.out);
+                }
+                s.push('\n');
+            }
+            if n.level_glide != 0.0 || n.formant_glide != 0.0 {
+                let _ = writeln!(s, "glides {} {}", n.level_glide, n.formant_glide);
+            }
+            if n.pasted || n.deleted {
+                let _ = writeln!(s, "flags {} {}", u8::from(n.pasted), u8::from(n.deleted));
+            }
         }
         let _ = writeln!(s, "end");
     }
     atomic_write(path, |f| f.write_all(s.as_bytes()))
 }
 
-fn num<T: std::str::FromStr>(it: &mut SplitAsciiWhitespace, line: usize) -> io::Result<T> {
+fn num<'a, T: std::str::FromStr>(it: &mut impl Iterator<Item = &'a str>, line: usize) -> io::Result<T> {
     it.next().and_then(|v| v.parse().ok()).ok_or_else(|| bad(line, "bad or missing number"))
 }
 
@@ -212,7 +248,22 @@ pub fn load_with(path: &Path, monitor: &Monitor) -> io::Result<Project> {
                 p.scale.tuning =
                     *Tuning::ALL.get(num::<usize>(&mut it, ln)?).ok_or_else(|| bad(ln, "tuning"))?;
             }
-            "meter" => p.tempo.beats_per_bar = num::<u32>(&mut it, ln)?.clamp(1, 32),
+            "custom" => {
+                p.scale.degrees = num::<u16>(&mut it, ln)? & 0x0FFF;
+                for c in &mut p.scale.offsets {
+                    let v: f32 = num(&mut it, ln)?;
+                    *c = if v.is_finite() { v.clamp(-100.0, 100.0) } else { 0.0 };
+                }
+            }
+            "meter" => p.tempo.set_signature(0, num(&mut it, ln)?),
+            "signature" => {
+                if p.tempo.signatures().len() > 1000 {
+                    return Err(bad(ln, "too many time signatures"));
+                }
+                let beat = num(&mut it, ln)?;
+                p.tempo.set_signature(beat, num(&mut it, ln)?);
+            }
+            "offset" => p.tempo.set_offset(num(&mut it, ln)?),
             "tempo" => {
                 if p.tempo.points().len() > 10_000 {
                     return Err(bad(ln, "too many tempo points"));
@@ -297,9 +348,31 @@ pub fn load_with(path: &Path, monitor: &Monitor) -> io::Result<Project> {
                     }
                     let (k, r) = l.split_once(' ').ok_or_else(|| bad(n, "bad line"))?;
                     let mut it = r.split_ascii_whitespace();
-                    if k == "attack" {
-                        let last = notes.last_mut().ok_or_else(|| bad(n, "attack without note"))?;
-                        last.attack = num(&mut it, n)?;
+                    if matches!(k, "attack" | "handles" | "glides" | "flags") {
+                        let last = notes.last_mut().ok_or_else(|| bad(n, "setting without note"))?;
+                        match k {
+                            "attack" => last.attack = num(&mut it, n)?,
+                            "glides" => {
+                                last.level_glide = num(&mut it, n)?;
+                                last.formant_glide = num(&mut it, n)?;
+                            }
+                            "flags" => {
+                                last.pasted = num::<u8>(&mut it, n)? != 0;
+                                last.deleted = num::<u8>(&mut it, n)? != 0;
+                            }
+                            _ => {
+                                last.handles.clear();
+                                let mut values = it.by_ref().peekable();
+                                while values.peek().is_some() {
+                                    if last.handles.len() >= MAX_HANDLES {
+                                        return Err(bad(n, "too many time handles"));
+                                    }
+                                    let src = num(&mut values, n)?;
+                                    let out = num(&mut values, n)?;
+                                    last.handles.push(Handle { src, out });
+                                }
+                            }
+                        }
                         last.sanitize();
                         continue;
                     }
