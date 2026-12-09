@@ -69,8 +69,8 @@ Linux, MSVC, MinGW and macOS builds.
 - Natural-sounding correction is signal processing, not a neural vocoder; large shifts
   can still sound processed.
 - Polyphonic results are well below commercial quality; octave doublings can merge.
-- Checked on synthetic audio and six openly licensed recordings (speech, trumpet,
-  music, drums; no sung vocals). Judge sound quality on your own material.
+- Checked on synthetic audio and seven openly licensed recordings (speech, trumpet,
+  music, drums and one short sung vocal). Judge sound quality on your own material.
 - Pitch detection can drop an octave on some notes and find false low notes in speech.
 
 ## Documentation

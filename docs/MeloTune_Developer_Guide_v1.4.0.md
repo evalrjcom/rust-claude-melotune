@@ -167,6 +167,11 @@ left alone, so ordinary merges release nothing. Binary names follow the version.
 
 ## Audit notes (v1.4.0)
 
+- On a sung recording (Vocadito 10, CC BY 4.0, not in this repository) pitch
+  detection agreed with librosa's pYIN to a median 6 cents with no octave errors.
+  It showed Correct Pitch splitting one held pitch across two semitones; fixed.
+- A single singer-wide tuning offset was tried on it and rejected: low and high notes
+  were off in different directions, so the offset moved a good note to the wrong one.
 - Found by the window test: a background job left the keyboard in an inspector text
   box, so Ctrl+Z and the arrows did nothing afterwards. Focus now returns to the editor.
 - Cancel during detection applied the result anyway; it now changes nothing.

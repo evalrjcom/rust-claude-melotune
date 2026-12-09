@@ -58,6 +58,41 @@ fn pitched_only(project: &Project, ids: &[u64]) -> Vec<u64> {
     ids.iter().copied().filter(|id| pitched.contains(id)).collect()
 }
 
+/// Longest silence between two notes that still count as back to back, seconds.
+const JOINED: f64 = 0.05;
+/// Sung pitches closer than this are heard as the same note, semitones.
+const SAME_PITCH: f32 = 0.25;
+
+/// Each note with the pitch it should be corrected to (v1.4.0). Back-to-back
+/// notes sung at the same pitch share one target: on either side of a halfway
+/// point they were pushed a semitone apart.
+fn goals<'a>(project: &'a Project, ids: &[u64], snap: Snap) -> Vec<(&'a crate::model::Note, f32)> {
+    let wanted: std::collections::HashSet<u64> = ids.iter().copied().collect();
+    let middle = |n: &crate::model::Note| n.start + n.length / 2.0;
+    let mut out = Vec::new();
+    for track in &project.tracks {
+        let mut notes: Vec<_> = track.notes.iter().filter(|n| n.live() && wanted.contains(&n.id)).collect();
+        notes.sort_by(|a, b| a.voice.cmp(&b.voice).then(a.start.total_cmp(&b.start)));
+        let joined = |a: &&crate::model::Note, b: &&crate::model::Note| {
+            a.voice == b.voice && (b.start - a.end()).abs() < JOINED && (b.pitch - a.pitch).abs() < SAME_PITCH
+        };
+        for run in notes.chunk_by(joined) {
+            let Some(anchor) = run.iter().max_by(|a, b| a.length.total_cmp(&b.length)) else { continue };
+            let shared = snap_pitch(project, anchor.pitch, middle(anchor), snap);
+            for &n in run {
+                let own = snap_pitch(project, n.pitch, middle(n), snap);
+                // Only close to the longest note, so a slow slide through a
+                // run is not dragged along; and only if the grid at this time
+                // (chords change) would give that pitch the same target.
+                let follow = (n.pitch - anchor.pitch).abs() < SAME_PITCH
+                    && snap_pitch(project, anchor.pitch, middle(n), snap) == shared;
+                out.push((n, if follow { shared } else { own }));
+            }
+        }
+    }
+    out
+}
+
 /// `correct_pitch` that leaves alone any note already within `tolerance` cents
 /// of its target, so good notes stay untouched audio (v1.4.0). Returns how many
 /// notes were corrected.
@@ -70,10 +105,10 @@ pub fn correct_pitch_beyond(
     tolerance: f32,
 ) -> usize {
     let tolerance = if tolerance.is_finite() { tolerance.max(0.0) } else { 0.0 };
-    let map: std::collections::HashMap<u64, f32> = project
-        .notes_in(&pitched_only(project, ids))
-        .filter_map(|n| {
-            let goal = snap_pitch(project, n.pitch, n.start + n.length / 2.0, snap);
+    let goals = goals(project, &pitched_only(project, ids), snap);
+    let map: std::collections::HashMap<u64, f32> = goals
+        .into_iter()
+        .filter_map(|(n, goal)| {
             let off = (goal - n.pitch).abs() * 100.0;
             (tolerance == 0.0 || off > tolerance).then(|| (n.id, n.pitch + (goal - n.pitch) * unit(center)))
         })

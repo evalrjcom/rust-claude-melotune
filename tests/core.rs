@@ -1491,3 +1491,29 @@ fn corrections_of_joined_notes_meet_halfway() {
     let join = short_pitch(&out, at) - base;
     assert!(join.abs() < 0.6, "{join}");
 }
+
+#[test]
+fn back_to_back_notes_at_one_pitch_get_one_target() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let first = p.tracks[0].notes[0].clone();
+    let second = p.split_note(first.id, first.start + first.length * 0.3).unwrap();
+    let ids = [first.id, second];
+    // Either side of the halfway point, but only 5 cents apart.
+    p.edit(&[first.id], |n| n.pitch = 46.52);
+    p.edit(&[second], |n| n.pitch = 46.47);
+    let mut joined = p.clone();
+    macros::correct_pitch(&mut joined, &ids, 1.0, 0.5, macros::Snap::Chromatic);
+    for id in ids {
+        assert_eq!(joined.note(id).unwrap().pitch, 46.0, "the longer note decides");
+    }
+    // After a pause they are separate notes, each to its nearest.
+    let mut apart = p.clone();
+    apart.edit(&[second], |n| n.start += 0.5);
+    macros::correct_pitch(&mut apart, &ids, 1.0, 0.5, macros::Snap::Chromatic);
+    assert_eq!(apart.note(first.id).unwrap().pitch, 47.0);
+    // A real step between them is kept.
+    let mut step = p.clone();
+    step.edit(&[first.id], |n| n.pitch = 46.9);
+    macros::correct_pitch(&mut step, &ids, 1.0, 0.5, macros::Snap::Chromatic);
+    assert_eq!((step.note(first.id).unwrap().pitch, step.note(second).unwrap().pitch), (47.0, 46.0));
+}

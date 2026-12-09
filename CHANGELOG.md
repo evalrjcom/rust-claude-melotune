@@ -26,6 +26,8 @@
 - Keyboard shortcuts could stop working after a background job.
 - Playing a backing track while recording scrolled the take's notes off screen.
 - Switching Loop on or off during playback was ignored until the next start.
+- Correct Pitch could push two back-to-back notes sung at the same pitch a semitone
+  apart.
 
 ## 1.3.1 - 2026-12-08
 

@@ -70,6 +70,9 @@ is selected.
 - **Correct Pitch (Ctrl+1):** pitch-center and drift strength; snap to chromatic,
   scale or chord grid. Percussive and Universal tracks are left alone.
   *Skip if within (cents)* leaves notes that are already close exactly as recorded.
+  Back-to-back notes sung within 25 cents of each other go to the same pitch, decided
+  by the longer one. A note sung near halfway between two semitones can still go the
+  wrong way: check it and nudge with the arrow keys.
 - **Quantize Time (Ctrl+2):** to the tempo grid, or to note starts of a reference track
   (matches within 0.3 s).
 - **Leveling (Ctrl+3):** raise quiet notes and lower loud ones.
