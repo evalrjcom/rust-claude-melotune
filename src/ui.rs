@@ -423,6 +423,8 @@ impl App {
 
     fn stop(&mut self) {
         self.player = None;
+        // v1.4.0: frees the last render and the project copy it was made from.
+        self.live.stopped();
     }
 
     fn play(&mut self) {
@@ -1328,10 +1330,14 @@ impl App {
                     let t = p.seconds();
                     let done = p.finished();
                     let mut s = self.state.borrow_mut();
-                    s.playhead = t;
-                    let visible = f64::from((self.editor.w() - state::KEY_W).max(1)) / s.pps;
-                    if t < s.scroll || t > s.scroll + visible * 0.95 {
-                        s.scroll = (t - visible * 0.1).max(0.0);
+                    // v1.4.0: while recording, the take owns the view; a backing
+                    // track playing along would scroll its notes out of sight.
+                    if s.take.is_none() {
+                        s.playhead = t;
+                        let visible = f64::from((self.editor.w() - state::KEY_W).max(1)) / s.pps;
+                        if t < s.scroll || t > s.scroll + visible * 0.95 {
+                            s.scroll = (t - visible * 0.1).max(0.0);
+                        }
                     }
                     drop(s);
                     if done {
@@ -1522,6 +1528,9 @@ impl App {
                 s.looping = !s.looping;
                 let on = s.looping;
                 drop(s);
+                if let Some(p) = &self.player {
+                    p.set_looping(on);
+                }
                 self.status(if on { "Loop on (drag on the ruler to set a range)" } else { "Loop off" });
             }
             Msg::ToggleClick => {

@@ -23,6 +23,8 @@ struct Shared {
     /// v1.4.0: the audio, replaceable while it plays, and where it ends.
     data: Swap,
     end: AtomicUsize,
+    /// v1.4.0: can be switched while playing.
+    looping: AtomicBool,
     position: AtomicUsize,
     done: AtomicBool,
     failed: AtomicBool,
@@ -38,7 +40,6 @@ fn output_stream<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: &StreamConfig,
     start: usize,
-    looping: bool,
     shared: Arc<Shared>,
 ) -> Result<Stream, String> {
     let channels = usize::from(config.channels).max(1);
@@ -53,7 +54,7 @@ fn output_stream<T: SizedSample + FromSample<f32>>(
                 let end = shared.end.load(Ordering::Relaxed);
                 for frame in out.chunks_mut(channels) {
                     if pos >= end {
-                        if looping && end > start {
+                        if shared.looping.load(Ordering::Relaxed) && end > start {
                             pos = start;
                         } else {
                             shared.done.store(true, Ordering::Relaxed);
@@ -94,16 +95,17 @@ impl Player {
         let shared = Arc::new(Shared {
             data: Swap::new(&data, data.len() + spare),
             end: AtomicUsize::new(range.1),
+            looping: AtomicBool::new(looping),
             position: AtomicUsize::new(from.clamp(range.0, range.1)),
             done: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         });
         let s = shared.clone();
         let stream = match supported.sample_format() {
-            SampleFormat::F32 => output_stream::<f32>(&device, &config, range.0, looping, s),
-            SampleFormat::I16 => output_stream::<i16>(&device, &config, range.0, looping, s),
-            SampleFormat::U16 => output_stream::<u16>(&device, &config, range.0, looping, s),
-            SampleFormat::I32 => output_stream::<i32>(&device, &config, range.0, looping, s),
+            SampleFormat::F32 => output_stream::<f32>(&device, &config, range.0, s),
+            SampleFormat::I16 => output_stream::<i16>(&device, &config, range.0, s),
+            SampleFormat::U16 => output_stream::<u16>(&device, &config, range.0, s),
+            SampleFormat::I32 => output_stream::<i32>(&device, &config, range.0, s),
             f => Err(format!("unsupported device format {f}")),
         }?;
         stream.play().map_err(|e| e.to_string())?;
@@ -120,6 +122,10 @@ impl Player {
         }
         self.shared.end.store(end.min(data.len()), Ordering::Relaxed);
         Update::Done
+    }
+
+    pub fn set_looping(&self, on: bool) {
+        self.shared.looping.store(on, Ordering::Relaxed);
     }
 
     pub fn seconds(&self) -> f64 {

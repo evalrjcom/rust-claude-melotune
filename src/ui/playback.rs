@@ -50,7 +50,12 @@ pub fn render_song(p: &Project, click: bool, rate: u32, cache: &Cache, m: &Monit
 impl Live {
     /// Remembers what a starting playback was made from.
     pub fn started(&mut self, project: Project, click: bool, range: Option<(f64, f64)>) {
+        self.stopped();
         self.heard = Some(Heard { project, click, range });
+    }
+
+    pub fn stopped(&mut self) {
+        self.heard = None;
         self.coming = None;
         self.ready = None;
     }

@@ -106,8 +106,12 @@ Undo keeps one copy of each unchanged note, shared between steps.
 
 `tools/gui_test.sh target/release/melotune` drives the real window under Xvfb with
 xdotool and checks saved files and the title. CI runs it on Linux. It covers editing,
-saving, undo/redo, shift by cents, Correct Pitch, key detection and reopening; not
-playback or recording.
+saving, undo/redo, shift by cents, Correct Pitch, key detection and reopening.
+
+`tools/gui_audio_test.sh` does the same for sound, on a private PulseAudio card: an
+edit heard during playback, Loop switched while playing, and recording over a backing
+track. It also needs `pulseaudio`, `pulseaudio-utils`, `libasound2-plugins` and
+ImageMagick. Real hardware is still untested.
 
 ## Recording
 
