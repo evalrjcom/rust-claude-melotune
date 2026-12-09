@@ -228,17 +228,93 @@ fn pitch_marks(x: &[f32], f0: &[f32], hop: usize, rate: u32) -> Vec<f64> {
     marks
 }
 
+/// Noise above this is "air" (breath, rasp) and is left where it is, Hz.
+const AIR_HZ: f64 = 3500.0;
+
+/// Windowed-sinc high-pass above `AIR_HZ`, centred so nothing is delayed.
+fn high_pass(x: &[f32], from: usize, to: usize, rate: u32, out: &mut [f32]) {
+    const HALF: usize = 24;
+    let cut = (AIR_HZ / f64::from(rate)).min(0.45);
+    let mut low: Vec<f64> = (0..=HALF * 2)
+        .map(|k| {
+            let n = k as f64 - HALF as f64;
+            let a = std::f64::consts::PI * n;
+            let sinc = if n == 0.0 { 2.0 * cut } else { (2.0 * cut * a).sin() / a };
+            sinc * (0.5 + 0.5 * (a / (HALF + 1) as f64).cos())
+        })
+        .collect();
+    let sum: f64 = low.iter().sum();
+    low.iter_mut().for_each(|v| *v /= sum);
+    for i in from.max(HALF)..to.min(x.len().saturating_sub(HALF)) {
+        let smooth: f64 = low.iter().zip(&x[i - HALF..]).map(|(w, v)| w * f64::from(*v)).sum();
+        out[i] = x[i] - smooth as f32;
+    }
+}
+
+/// v1.4.0: the breath and rasp of voiced audio: what lies above `AIR_HZ` in
+/// cycles where it does not repeat. Pitch shifting noise makes it repeat like a
+/// tone, much of the "synthetic" sound, so it is left where it is. Where the
+/// highs do repeat (bright harmonics) they are shifted as before.
+fn air_of(x: &[f32], marks: &[f64], rate: u32) -> Vec<f32> {
+    let mut high = vec![0.0f32; x.len()];
+    let longest = f64::from(rate) / 40.0;
+    let joined = |a: f64, b: f64| b - a < longest;
+    // One stretch of marks per voiced passage.
+    let mut start = 0;
+    let mut air = vec![0.0f32; x.len()];
+    for end in 1..=marks.len() {
+        if end < marks.len() && joined(marks[end - 1], marks[end]) {
+            continue;
+        }
+        let passage = &marks[start..end];
+        start = end;
+        if passage.len() < 4 {
+            continue;
+        }
+        let (from, to) = (passage[0] as usize, (passage[passage.len() - 1] as usize).min(x.len()));
+        high_pass(x, from, to, rate, &mut high);
+        // Share of each cycle's highs that is noise, 0 or 1 for clear cases.
+        let mut share: Vec<f32> = passage
+            .windows(2)
+            .map(|w| {
+                let period = (w[1] - w[0]).round() as usize;
+                let same = likeness(&high, w[0] as usize, w[1] as usize, period.max(32));
+                ((0.7 - same) / 0.4).clamp(0.0, 1.0)
+            })
+            .collect();
+        // Nothing is held back at the edges, so the joins stay clean.
+        share.insert(0, 0.0);
+        if let Some(last) = share.last_mut() {
+            *last = 0.0;
+        }
+        for (k, w) in passage.windows(2).enumerate() {
+            let (a, b) = (w[0] as usize, (w[1] as usize).min(to));
+            for i in a..b {
+                let t = (i - a) as f32 / (b - a).max(1) as f32;
+                let g = share[k] + (share.get(k + 1).copied().unwrap_or(0.0) - share[k]) * t;
+                air[i] = high[i] * g;
+            }
+        }
+    }
+    air
+}
+
 /// A source prepared for pitch shifting.
 struct Prepared {
     f0: Vec<f32>,
     marks: Vec<f64>,
+    /// `audio - air`: what gets shifted.
+    body: Vec<f32>,
+    air: Vec<f32>,
 }
 
 impl Prepared {
     fn new(audio: &[f32], f0: &[f32], hop: usize, rate: u32) -> Prepared {
         let f0 = bridge(f0, (rate as usize * 3 / 100 / hop).max(1));
         let marks = pitch_marks(audio, &f0, hop, rate);
-        Prepared { f0, marks }
+        let air = air_of(audio, &marks, rate);
+        let body = audio.iter().zip(&air).map(|(x, a)| x - a).collect();
+        Prepared { f0, marks, body, air }
     }
 
     /// Index of the mark closest to `s`.
@@ -336,7 +412,7 @@ fn psola(
             for i in first..=last as usize {
                 let k = i as f64 - at;
                 let w = 0.5 + 0.5 * (std::f64::consts::PI * k / reach).cos() as f32;
-                out[i] += dsp::sample_at(src.audio, center + k * stretch) * w * gain;
+                out[i] += dsp::sample_at(&prepared.body, center + k * stretch) * w * gain;
                 weight[i] += w;
             }
         }
@@ -345,6 +421,21 @@ fn psola(
     }
     for (o, w) in out.iter_mut().zip(&weight) {
         *o /= w.max(1.0);
+    }
+    // v1.4.0: breath goes back where it was, at its own pitch.
+    if time.stretched() {
+        let air = time.warp(
+            &prepared.air,
+            pre.min(time.from),
+            post.min(src.audio.len() - time.from - time.src_len),
+            1.0,
+            rate,
+        );
+        out.iter_mut().skip(pre - pre.min(time.from)).zip(air).for_each(|(o, a)| *o += a);
+    } else {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o += dsp::sample_at(&prepared.air, time.source(i as f64 - pre as f64));
+        }
     }
     (out, grains)
 }
@@ -390,6 +481,7 @@ impl TimeMap<'_> {
 }
 
 /// A rendered piece placed on the output timeline.
+#[derive(Clone)]
 struct Clip {
     start: isize,
     pre: usize,
@@ -400,7 +492,7 @@ struct Clip {
 }
 
 /// Extra source samples either side of a segment, and how they are faded.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Margins {
     pre: usize,
     post: usize,
@@ -476,11 +568,48 @@ fn changes_pitch(note: &Note, prev: Option<&Note>) -> bool {
         })
 }
 
+/// Half-width of the blend where two corrected notes meet, seconds.
+const JOIN: f64 = 0.045;
+
+/// v1.4.0: two notes sung without a break, corrected by different amounts, used
+/// to jump from one correction to the other in a single cycle (the "autotune"
+/// step). Returns what to add to this note's shift at output sample `u`.
+fn join_blend(note: &Note, prev: Option<&Note>, next: Option<&Note>, u: f64, len: f64, sr: f64) -> f32 {
+    let amount = |n: &Note| n.pitch - n.pitch_orig;
+    // 1 at the boundary, 0 once `width` samples away.
+    let fade = |distance: f64, width: f64| {
+        let t = (distance / width).clamp(0.0, 1.0) as f32;
+        1.0 - t * t * (3.0 - 2.0 * t)
+    };
+    let width = (JOIN * sr).min(len / 3.0).max(1.0);
+    let mut add = 0.0;
+    if let Some(p) = prev.filter(|p| (note.start - p.end()).abs() < 0.03 && note.transition <= 1e-4) {
+        let step = amount(p) - amount(note);
+        add += if p.pitch_edited() {
+            // Both are resynthesised: each goes half of the way.
+            0.5 * step * fade(u, width)
+        } else {
+            // The note before is untouched audio, so this one starts where it is.
+            step * fade(u, width * 2.0)
+        };
+    }
+    if let Some(n) = next.filter(|n| (n.start - note.end()).abs() < 0.03 && n.transition <= 1e-4) {
+        let step = amount(n) - amount(note);
+        add += if n.pitch_edited() {
+            0.5 * step * fade(len - u, width)
+        } else {
+            step * fade(len - u, width * 2.0)
+        };
+    }
+    add
+}
+
 #[allow(clippy::too_many_arguments)]
 fn note_clip(
     track: &Track,
     note: &Note,
     prev: Option<&Note>,
+    next: Option<&Note>,
     rate: u32,
     a4: f32,
     margins: Margins,
@@ -510,6 +639,8 @@ fn note_clip(
         |data: Vec<f32>| Clip { start: start as isize, pre, data, ramp_in: m.ramp_in, ramp_out: m.ramp_out };
     let periodic = matches!(track.algorithm, Algorithm::Melodic | Algorithm::Polyphonic);
     let sib_gain = db(note.sibilant_db);
+    // Smoothing looks at the neighbour even across a tiny gap or overlap.
+    let before = prev;
     // Pitch, level and formant arrive from a note that ends right before.
     let prev = prev.filter(|p| note.start - p.end() < 0.1);
     // Smooth 0..1 over the first `seconds` of the note.
@@ -543,6 +674,7 @@ fn note_clip(
                 }
             }
             p - heard.get(i).copied().unwrap_or(note.pitch_orig)
+                + join_blend(note, before, next, u, out_len as f64, sr)
         };
         let (mut data, grains) =
             psola(&src, prepared, &time, start, pre, post, rate, formant, sib_gain, lattice, shift);
@@ -648,9 +780,149 @@ pub fn render_track(track: &Track, rate: u32, a4: f32) -> Vec<f32> {
     render_track_with(track, rate, a4, &Monitor::default()).unwrap_or_default()
 }
 
-/// `render_track` counting one progress step per note; `None` when cancelled.
+/// Everything a note's audio depends on, and the result.
+struct CachedClip {
+    note: Note,
+    prev: Option<Note>,
+    next: Option<Note>,
+    margins: Margins,
+    lattice_in: Vec<f64>,
+    clip: Clip,
+    lattice_out: Vec<f64>,
+}
+
+/// What can be reused between renders of one track.
+#[derive(Default)]
+struct TrackCache {
+    /// Source the entries were made from; a change empties the cache.
+    audio: Weak<crate::wav::Audio>,
+    analysis: Weak<Analysis>,
+    algorithm: Option<Algorithm>,
+    rate: u32,
+    a4: f32,
+    prepared: HashMap<Option<usize>, Prepared>,
+    clips: HashMap<u64, CachedClip>,
+    /// The finished track and what it was made of.
+    whole: Option<(Vec<Note>, crate::model::Sound, Arc<Vec<f32>>)>,
+}
+
+impl TrackCache {
+    fn belongs(&self, track: &Track) -> bool {
+        std::ptr::eq(self.audio.as_ptr(), Arc::as_ptr(&track.audio))
+    }
+
+    fn adopt(&mut self, track: &Track, rate: u32, a4: f32) {
+        let same = self.belongs(track)
+            && std::ptr::eq(self.analysis.as_ptr(), Arc::as_ptr(&track.analysis))
+            && self.algorithm == Some(track.algorithm)
+            && (self.rate, self.a4) == (rate, a4);
+        if !same {
+            *self = TrackCache {
+                audio: Arc::downgrade(&track.audio),
+                analysis: Arc::downgrade(&track.analysis),
+                algorithm: Some(track.algorithm),
+                rate,
+                a4,
+                ..TrackCache::default()
+            };
+        }
+    }
+
+    /// `note_clip`, reusing the last result when nothing it reads has changed.
+    #[allow(clippy::too_many_arguments)]
+    fn clip(
+        &mut self,
+        track: &Track,
+        note: &Note,
+        prev: Option<&Note>,
+        next: Option<&Note>,
+        margins: Margins,
+        lattice: &mut Vec<f64>,
+        made: &mut usize,
+    ) -> Clip {
+        let hit = self.clips.get(&note.id).filter(|c| {
+            c.note == *note
+                && c.prev.as_ref() == prev
+                && c.next.as_ref() == next
+                && c.margins == margins
+                && c.lattice_in == *lattice
+        });
+        if let Some(c) = hit {
+            lattice.clone_from(&c.lattice_out);
+            return c.clip.clone();
+        }
+        *made += 1;
+        let lattice_in = lattice.clone();
+        let mut prepared = self.prepared.remove(&note.voice);
+        let clip = note_clip(track, note, prev, next, self.rate, self.a4, margins, &mut prepared, lattice);
+        if let Some(p) = prepared {
+            self.prepared.insert(note.voice, p);
+        }
+        let entry = CachedClip {
+            note: note.clone(),
+            prev: prev.cloned(),
+            next: next.cloned(),
+            margins,
+            lattice_in,
+            clip: clip.clone(),
+            lattice_out: lattice.clone(),
+        };
+        self.clips.insert(note.id, entry);
+        clip
+    }
+}
+
+/// Rendered tracks and notes kept between playbacks and exports (v1.4.0).
+#[derive(Default)]
+pub struct RenderCache {
+    tracks: Vec<TrackCache>,
+    /// Notes synthesised since the cache was made (the rest were reused).
+    pub made: usize,
+}
+
+impl RenderCache {
+    /// The rendered track; `None` when cancelled.
+    pub fn track(&mut self, track: &Track, rate: u32, a4: f32, monitor: &Monitor) -> Option<Arc<Vec<f32>>> {
+        let i = match self.tracks.iter().position(|c| c.belongs(track)) {
+            Some(i) => i,
+            None => {
+                // Forget tracks whose audio is gone.
+                self.tracks.retain(|c| c.audio.strong_count() > 0);
+                self.tracks.push(TrackCache::default());
+                self.tracks.len() - 1
+            }
+        };
+        let cache = &mut self.tracks[i];
+        cache.adopt(track, rate, a4);
+        if let Some((notes, sound, out)) = &cache.whole {
+            if *notes == track.notes && *sound == track.sound {
+                monitor.advance(track.notes.len());
+                return Some(out.clone());
+            }
+        }
+        let out = Arc::new(render_into(track, monitor, cache, &mut self.made)?);
+        let ids: std::collections::HashSet<u64> = track.notes.iter().map(|n| n.id).collect();
+        cache.clips.retain(|id, _| ids.contains(id));
+        cache.whole = Some((track.notes.clone(), track.sound, out.clone()));
+        Some(out)
+    }
+}
+
 /// `render_track` with progress; `None` when cancelled.
 pub fn render_track_with(track: &Track, rate: u32, a4: f32, monitor: &Monitor) -> Option<Vec<f32>> {
+    let mut cache = TrackCache::default();
+    cache.adopt(track, rate, a4);
+    render_into(track, monitor, &mut cache, &mut 0)
+}
+
+/// Renders a track, one progress step per note.
+fn render_into(
+    track: &Track,
+    monitor: &Monitor,
+    cache: &mut TrackCache,
+    made: &mut usize,
+) -> Option<Vec<f32>> {
+    let (rate, a4) = (cache.rate, cache.a4);
     let src = &track.audio.samples;
     if track.notes.iter().all(|n| !n.is_edited(rate)) {
         monitor.advance(track.notes.len());
@@ -684,7 +956,7 @@ pub fn render_track_with(track: &Track, rate: u32, a4: f32, monitor: &Monitor) -
                 // outside the note. Keep all of it, and crossfade only where the
                 // user split a voice (edits used to drop the note's edges).
                 let ramp = rate as usize / 100;
-                let (mut prepared, mut lattice) = (None, Vec::new());
+                let mut lattice = Vec::new();
                 for n in &parts {
                     if monitor.cancelled() {
                         return None;
@@ -699,7 +971,7 @@ pub fn render_track_with(track: &Track, rate: u32, a4: f32, monitor: &Monitor) -
                         ramp_out: if joined_after { xf * 2 } else { 0 },
                     };
                     // Note positions are absolute; clips read from the voice buffer.
-                    let clip = note_clip(track, n, None, rate, a4, margins, &mut prepared, &mut lattice);
+                    let clip = cache.clip(track, n, None, None, margins, &mut lattice, made);
                     place(&mut out, &clip);
                 }
             }
@@ -751,28 +1023,27 @@ pub fn render_track_with(track: &Track, rate: u32, a4: f32, monitor: &Monitor) -
         for (i, w) in order.windows(2).enumerate() {
             gap(w[0].src_end, w[1].src_start, w[0].end(), w[1].start, after[i], before[i + 1]);
         }
-        let (mut prepared, mut lattice) = (None, Vec::new());
+        let mut lattice = Vec::new();
         for (i, n) in order.iter().enumerate() {
             if monitor.cancelled() {
                 return None;
             }
             monitor.advance(1);
             let prev = i.checked_sub(1).map(|j| order[j]).filter(|p| p.live());
+            let next = order.get(i + 1).copied().filter(|p| p.live());
             let margins = Margins::crossfade(before[i], after[i]);
-            let clip = note_clip(track, n, prev, rate, a4, margins, &mut prepared, &mut lattice);
+            let clip = cache.clip(track, n, prev, next, margins, &mut lattice, made);
             place(&mut out, &clip);
         }
     }
     let ramp = rate as usize / 100;
-    let mut sources: std::collections::HashMap<Option<usize>, Option<Prepared>> = Default::default();
     for n in track.notes.iter().filter(|n| n.pasted) {
         if monitor.cancelled() {
             return None;
         }
         monitor.advance(1);
         let margins = Margins::crossfade(ramp, ramp);
-        let prepared = sources.entry(n.voice).or_default();
-        let mut clip = note_clip(track, n, None, rate, a4, margins, prepared, &mut Vec::new());
+        let mut clip = cache.clip(track, n, None, None, margins, &mut Vec::new(), made);
         // v1.3.1: a copy of audio at the very start or end of the file has no
         // margin to fade over, and started or stopped with a click.
         clip.ramp_in = clip.ramp_in.max(ramp / 2);
@@ -794,6 +1065,11 @@ pub fn mix(project: &Project) -> Vec<f32> {
 
 /// `mix` that reports progress and returns `None` when cancelled (v1.1.0).
 pub fn mix_with(project: &Project, monitor: &Monitor) -> Option<Vec<f32>> {
+    mix_cached(project, monitor, &mut RenderCache::default())
+}
+
+/// `mix_with` that only redoes what changed since the last call (v1.4.0).
+pub fn mix_cached(project: &Project, monitor: &Monitor, cache: &mut RenderCache) -> Option<Vec<f32>> {
     // v1.3.1: muted tracks are not rendered, so they are not counted either.
     let total = (0..project.tracks.len()).filter(|i| audible(project, *i));
     monitor.stage("Rendering", total.map(|i| project.tracks[i].notes.len()).sum());
@@ -802,12 +1078,12 @@ pub fn mix_with(project: &Project, monitor: &Monitor) -> Option<Vec<f32>> {
         if !audible(project, i) {
             continue;
         }
-        let r = render_track_with(t, project.sample_rate, project.a4, monitor)?;
+        let r = cache.track(t, project.sample_rate, project.a4, monitor)?;
         if r.len() > out.len() {
             out.resize(r.len(), 0.0);
         }
         let g = db(t.gain_db);
-        for (o, v) in out.iter_mut().zip(&r) {
+        for (o, v) in out.iter_mut().zip(r.iter()) {
             *o += v * g;
         }
     }

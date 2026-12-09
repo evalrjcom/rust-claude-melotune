@@ -1,4 +1,4 @@
-# MeloTune v1.3.1
+# MeloTune v1.4.0
 
 A note-based pitch and time editor written in Rust with an FLTK interface,
 modelled on the published feature set of Melodyne 5 studio.
@@ -30,7 +30,7 @@ Linux, MSVC, MinGW and macOS builds.
 
 ## Feature status
 
-| Melodyne studio feature | MeloTune v1.3.1 |
+| Melodyne studio feature | MeloTune v1.4.0 |
 | --- | --- |
 | Melodic algorithm, sibilant detection | Yes |
 | Percussive, Percussive Pitched, Universal | Yes (onset based) |
@@ -41,7 +41,7 @@ Linux, MSVC, MinGW and macOS builds.
 | Timing and note separation | Yes (move, stretch, split, glue) |
 | Time handles inside a note | Yes |
 | Copy, cut, paste and delete notes | Yes, within the track they came from |
-| Correct Pitch, Quantize Time, Leveling macros | Yes, across tracks |
+| Correct Pitch, Quantize Time, Leveling macros | Yes, across tracks; plus shift by cents |
 | Quantize to a reference track | Yes |
 | Multitrack and multitrack note editing | Yes, up to 64 tracks |
 | Chord Track, chord recognition, Chord Grid | Yes |
@@ -65,7 +65,9 @@ Linux, MSVC, MinGW and macOS builds.
 - Recording was tested with virtual devices, not with physical hardware.
 - The macOS app has not been used on a real Mac: sound, recording and keys are unchecked.
 - WAV only, up to 30 minutes and 512 MiB per file.
-- Edits are heard the next time playback starts, not while it runs.
+- Edits made during playback are heard after a short re-render, not instantly.
+- Natural-sounding correction is signal processing, not a neural vocoder; large shifts
+  can still sound processed.
 - Polyphonic results are well below commercial quality; octave doublings can merge.
 - Checked on synthetic audio and six openly licensed recordings (speech, trumpet,
   music, drums; no sung vocals). Judge sound quality on your own material.
@@ -73,6 +75,6 @@ Linux, MSVC, MinGW and macOS builds.
 
 ## Documentation
 
-- [User guide](docs/MeloTune_User_Guide_v1.3.1.md)
-- [Developer guide](docs/MeloTune_Developer_Guide_v1.3.1.md)
+- [User guide](docs/MeloTune_User_Guide_v1.4.0.md)
+- [Developer guide](docs/MeloTune_Developer_Guide_v1.4.0.md)
 - [Changelog](CHANGELOG.md)

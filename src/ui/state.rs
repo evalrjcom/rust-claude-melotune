@@ -147,7 +147,18 @@ pub enum Drag {
     },
 }
 
+/// The take being recorded, as shown in the editor (v1.4.0).
+#[derive(Default)]
+pub struct LiveTake {
+    pub notes: Vec<melotune::analysis::LiveNote>,
+    /// Pitch frames received and their length in seconds.
+    pub frames: usize,
+    pub hop: f64,
+    pub seconds: f64,
+}
+
 pub struct State {
+    pub take: Option<LiveTake>,
     pub project: Project,
     pub history: History,
     pub selection: HashSet<u64>,
@@ -178,6 +189,7 @@ pub struct State {
 impl State {
     pub fn new() -> State {
         State {
+            take: None,
             project: Project::default(),
             history: History::default(),
             selection: HashSet::new(),

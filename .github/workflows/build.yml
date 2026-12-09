@@ -18,12 +18,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libx11-dev libxext-dev libxft-dev libxinerama-dev \
             libxcursor-dev libxfixes-dev libxrender-dev libfontconfig1-dev libpango1.0-dev \
-            libgl1-mesa-dev libglu1-mesa-dev
+            libgl1-mesa-dev libglu1-mesa-dev xvfb xdotool
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --release -- -D warnings
       - run: cargo test --locked --release
       - run: cargo build --locked --release
+      - name: Window tests
+        run: timeout 300 tools/gui_test.sh
       - name: Collect binary
         run: |
           v=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)

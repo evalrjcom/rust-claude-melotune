@@ -6,6 +6,7 @@ mod commands;
 mod dialogs;
 mod editor;
 mod input_ui;
+mod playback;
 mod state;
 
 use dialogs::{form, Field};
@@ -43,6 +44,7 @@ pub enum Msg {
     Merge,
     SetTool(Tool),
     CorrectPitch,
+    ShiftPitch,
     Quantize,
     Level,
     ScaleEditor,
@@ -85,12 +87,29 @@ pub enum Msg {
 /// Results from worker threads.
 enum Job {
     Reanalysed(Box<Project>),
-    Loaded { project: Box<Project>, path: Option<PathBuf>, errors: Vec<String>, replace: bool, dirty: bool },
-    Rendered { data: Vec<f32>, rate: u32, from: f64, range: (f64, f64), looping: bool },
+    Loaded {
+        project: Box<Project>,
+        path: Option<PathBuf>,
+        errors: Vec<String>,
+        replace: bool,
+        dirty: bool,
+    },
+    Rendered {
+        data: Vec<f32>,
+        rate: u32,
+        from: f64,
+        range: (f64, f64),
+        looping: bool,
+    },
     Exported(String),
-    Restored { project: Box<Project>, orphan: Box<recovery::Orphan> },
+    Restored {
+        project: Box<Project>,
+        orphan: Box<recovery::Orphan>,
+    },
     Cancelled,
     Failed(String),
+    /// v1.4.0: something to do on the UI thread with a worker's result.
+    Apply(Box<dyn FnOnce(&mut App) + Send>),
 }
 
 const INSPECTOR: [(&str, f64, f64, f64); 14] = [
@@ -131,6 +150,7 @@ struct App {
     grid: menu::Choice,
     tools: Vec<button::RadioButton>,
     player: Option<audio::Player>,
+    live: playback::Live,
     recorder: Option<audio::Recorder>,
     /// Saved microphone / interface choice.
     input: melotune::input::Settings,
@@ -246,6 +266,23 @@ impl App {
         self.start_job(label, true, work);
     }
 
+    /// v1.4.0: finds something on a worker and applies it on the UI thread,
+    /// unless Cancel was pressed meanwhile.
+    fn detect<T: Send + 'static>(
+        &mut self,
+        label: &str,
+        find: impl FnOnce() -> T + Send + 'static,
+        apply: impl FnOnce(&mut App, T) + Send + 'static,
+    ) {
+        self.spawn(label, move |m| {
+            let found = find();
+            if m.cancelled() {
+                return Job::Cancelled;
+            }
+            Job::Apply(Box::new(move |app: &mut App| apply(app, found)))
+        });
+    }
+
     fn start_job(
         &mut self,
         label: &str,
@@ -308,6 +345,11 @@ impl App {
             } else {
                 w.deactivate();
             }
+        }
+        // v1.4.0: disabling the editor hands the keyboard to a text box in the
+        // inspector, where Ctrl+Z and the arrows would stay afterwards.
+        if on {
+            let _ = self.editor.take_focus();
         }
     }
 
@@ -401,20 +443,16 @@ impl App {
         };
         let from = if s.playhead >= range.0 && s.playhead < range.1 - 0.01 { s.playhead } else { range.0 };
         let (looping, click) = (s.looping, s.click);
+        let fixed = s.loop_range;
         drop(s);
         if range.1 <= range.0 {
             return;
         }
-        self.spawn("Rendering...", move |m| {
-            let Some(mut data) = render::mix_with(&p, m) else { return Job::Cancelled };
-            data.resize((p.duration() * f64::from(p.sample_rate)).ceil() as usize, 0.0);
-            if click {
-                render::click(&p, &mut data);
-            }
-            let Some(data) = melotune::dsp::resample_with(&data, p.sample_rate, rate, m) else {
-                return Job::Cancelled;
-            };
-            Job::Rendered { data, rate, from, range, looping }
+        self.live.started(p.clone(), click, fixed);
+        let cache = self.live.cache.clone();
+        self.spawn("Rendering...", move |m| match playback::render_song(&p, click, rate, &cache, m) {
+            Some(data) => Job::Rendered { data, rate, from, range, looping },
+            None => Job::Cancelled,
         });
         self.rendering = self.busy;
     }
@@ -560,6 +598,7 @@ impl App {
                         if replace {
                             // The previous work was discarded on purpose.
                             self.autosave.clear();
+                            self.live = playback::Live::default();
                             s.history.clear();
                             s.project = *project;
                             s.path = path;
@@ -602,11 +641,12 @@ impl App {
                     match audio::Player::start(data, at(from), (at(range.0), at(range.1)), looping) {
                         Ok(p) => {
                             self.player = Some(p);
-                            self.status("Playing (edits are heard on the next start)");
+                            self.status("Playing (edits are heard as you make them)");
                         }
                         Err(e) => alert(&format!("Cannot play: {e}")),
                     }
                 }
+                Job::Apply(act) => act(self),
                 Job::Failed(e) => {
                     self.status("Failed");
                     alert(&e);
@@ -639,21 +679,34 @@ impl App {
                 p
             }
         };
-        let result = project::save(&mut self.state.borrow_mut().project, &path);
-        match result {
-            Ok(()) => {
-                {
-                    let mut s = self.state.borrow_mut();
-                    let s = &mut *s;
-                    s.history.adopt_paths(&s.project);
-                    s.path = Some(path);
-                    s.dirty = false;
+        // v1.4.0: written by a worker, so a large project does not freeze the
+        // window. Editing waits until it is done.
+        let mut copy = self.state.borrow().project.clone();
+        self.start_job("Saving...", false, move |_| {
+            let result = project::save(&mut copy, &path);
+            Job::Apply(Box::new(move |app: &mut App| match result {
+                Ok(()) => app.saved(&copy, path),
+                Err(e) => alert(&format!("Save failed: {e}")),
+            }))
+        });
+    }
+
+    fn saved(&mut self, written: &Project, path: PathBuf) {
+        {
+            let mut s = self.state.borrow_mut();
+            let s = &mut *s;
+            // Saving may have given recordings a file of their own.
+            for t in &mut s.project.tracks {
+                if let Some(w) = written.tracks.iter().find(|w| Arc::ptr_eq(&w.audio, &t.audio)) {
+                    t.path.clone_from(&w.path);
                 }
-                self.autosave.clear();
-                self.status("Saved");
             }
-            Err(e) => alert(&format!("Save failed: {e}")),
+            s.history.adopt_paths(&s.project);
+            s.path = Some(path);
+            s.dirty = false;
         }
+        self.autosave.clear();
+        self.status("Saved");
     }
 
     fn pick_algorithm(&self) -> Option<Algorithm> {
@@ -719,15 +772,17 @@ impl App {
             alert("That file is the source of a track. Choose a different name.");
             return;
         }
+        let cache = self.live.cache.clone();
         // v1.0.1: rendering runs on a worker; long exports froze the window.
         self.spawn("Exporting...", move |m| {
             let samples = match active.and_then(|i| p.tracks.get(i)) {
                 // v1.3.1: shows progress and can be cancelled, like the mix.
                 Some(t) => {
                     m.stage("Rendering", t.notes.len());
-                    render::render_track_with(t, p.sample_rate, p.a4, m)
+                    let done = playback::lock(&cache).track(t, p.sample_rate, p.a4, m);
+                    done.map(|d| d.to_vec())
                 }
-                None => render::mix_with(&p, m),
+                None => render::mix_cached(&p, m, &mut playback::lock(&cache)),
             };
             let Some(samples) = samples.filter(|_| !m.cancelled()) else { return Job::Cancelled };
             if samples.is_empty() {
@@ -781,15 +836,34 @@ impl App {
                     options: ["Chromatic", "Scale", "Chord Grid"].map(String::from).to_vec(),
                     value: current,
                 },
+                // v1.4.0: good notes are left exactly as recorded.
+                Field::Number { label: "Skip if within (cents)", min: 0.0, max: 100.0, value: 0.0 },
             ],
         ) else {
             return;
         };
         let snap = [Snap::Chromatic, Snap::Scale, Snap::ChordGrid][(v[2] as usize).min(2)];
         let ids = self.state.borrow().targets();
-        self.state
-            .borrow_mut()
-            .change(|p| macros::correct_pitch(p, &ids, v[0] as f32 / 100.0, v[1] as f32 / 100.0, snap));
+        let (center, drift) = (v[0] as f32 / 100.0, v[1] as f32 / 100.0);
+        let mut fixed = 0;
+        self.state.borrow_mut().change(|p| {
+            fixed = macros::correct_pitch_beyond(p, &ids, center, drift, snap, v[3] as f32);
+        });
+        self.status(&format!("Corrected {fixed} note(s)"));
+    }
+
+    /// v1.4.0: moves the selection (or the whole track) by a number of cents.
+    fn shift_pitch(&mut self) {
+        let Some(v) = form(
+            "Shift pitch (100 cents = 1 semitone)",
+            &[Field::Number { label: "Cents (+ up, - down)", min: -2400.0, max: 2400.0, value: 0.0 }],
+        ) else {
+            return;
+        };
+        let ids = self.state.borrow().targets();
+        let mut moved = 0;
+        self.state.borrow_mut().change(|p| moved = macros::shift_cents(p, &ids, v[0] as f32));
+        self.status(&format!("Shifted {moved} note(s) by {:+.0} cents", v[0]));
     }
 
     fn quantize(&mut self) {
@@ -876,26 +950,40 @@ impl App {
     }
 
     fn detect_key(&mut self) {
-        let found =
-            {
-                let s = self.state.borrow();
-                music::detect_key(
-                    s.project.tracks.iter().filter(|t| t.algorithm.is_pitched()).flat_map(|t| {
-                        t.notes.iter().filter(|n| n.live()).map(|n| (n.pitch, n.length as f32))
-                    }),
-                )
+        // v1.4.0: detection runs on a worker.
+        let p = self.state.borrow().project.clone();
+        let find = move || {
+            music::detect_key(
+                p.tracks
+                    .iter()
+                    .filter(|t| t.algorithm.is_pitched())
+                    .flat_map(|t| t.notes.iter().filter(|n| n.live()).map(|n| (n.pitch, n.length as f32))),
+            )
+        };
+        self.detect("Detecting key...", find, |app, found| {
+            app.status("Ready");
+            let Some((root, kind)) = found else {
+                return alert("There are no pitched notes to analyse.");
             };
-        match found {
-            Some((root, kind)) => {
-                self.state.borrow_mut().change(|p| {
-                    p.scale.root = root;
-                    p.scale.kind = kind;
-                });
-                let name = self.state.borrow().project.scale.name();
-                self.status(&format!("Detected key: {name}"));
-            }
-            None => alert("There are no pitched notes to analyse."),
-        }
+            app.state.borrow_mut().change(|p| {
+                p.scale.root = root;
+                p.scale.kind = kind;
+            });
+            let name = app.state.borrow().project.scale.name();
+            app.status(&format!("Detected key: {name}"));
+        });
+    }
+
+    fn detect_chords(&mut self) {
+        let p = self.state.borrow().project.clone();
+        self.detect(
+            "Detecting chords...",
+            move || analysis::detect_chords(&p),
+            |app, chords| {
+                app.state.borrow_mut().change(|p| p.chords = chords);
+                app.status("Ready");
+            },
+        );
     }
 
     fn tempo_editor(&mut self) {
@@ -983,15 +1071,31 @@ impl App {
         }
     }
 
-    /// Stretches the active track from its own tempo to the song's.
-    fn auto_stretch(&mut self) {
-        let Some((index, found, song)) = ({
+    /// Finds the active track's tempo on a worker, then calls `then`.
+    fn with_track_tempo(&mut self, then: impl FnOnce(&mut App, usize, Option<f64>) + Send + 'static) {
+        let Some((index, audio)) = ({
             let s = self.state.borrow();
-            let song = s.project.tempo.points()[0].bpm;
-            s.project.tracks.get(s.active).map(|t| (s.active, analysis::detect_tempo(&t.audio), song))
+            s.project.tracks.get(s.active).map(|t| (s.active, t.audio.clone()))
         }) else {
             return;
         };
+        self.detect(
+            "Detecting tempo...",
+            move || analysis::detect_tempo(&audio),
+            move |app, found| {
+                app.status("Ready");
+                then(app, index, found);
+            },
+        );
+    }
+
+    /// Stretches the active track from its own tempo to the song's.
+    fn auto_stretch(&mut self) {
+        self.with_track_tempo(|app, index, found| app.ask_stretch(index, found));
+    }
+
+    fn ask_stretch(&mut self, index: usize, found: Option<f64>) {
+        let song = self.state.borrow().project.tempo.points()[0].bpm;
         let title = match found {
             Some(_) => format!("Fit this track to {song:.1} BPM"),
             None => format!("No tempo found - enter it ({song:.1} BPM song)"),
@@ -1016,18 +1120,14 @@ impl App {
     }
 
     fn detect_tempo(&mut self) {
-        let found = {
-            let s = self.state.borrow();
-            s.project.tracks.get(s.active).and_then(|t| analysis::detect_tempo(&t.audio))
-        };
-        match found {
+        self.with_track_tempo(|app, _, found| match found {
             Some(bpm) => {
                 // v1.3.0: keeps time signatures and the position of bar 1.
-                self.state.borrow_mut().change(|p| p.tempo.set_single(bpm));
-                self.status(&format!("Detected tempo: {bpm} BPM"));
+                app.state.borrow_mut().change(|p| p.tempo.set_single(bpm));
+                app.status(&format!("Detected tempo: {bpm} BPM"));
             }
             None => alert("Could not find a tempo in the active track (needs 3 s of rhythmic audio)."),
-        }
+        });
     }
 
     fn edit_chord(&mut self, time: f64) {
@@ -1220,6 +1320,10 @@ impl App {
                 }
                 self.show_progress();
                 self.autosave_tick();
+                self.show_take();
+                if !self.busy {
+                    self.follow_edits();
+                }
                 if let Some(p) = &self.player {
                     let t = p.seconds();
                     let done = p.finished();
@@ -1250,6 +1354,7 @@ impl App {
                 if self.may_discard() {
                     self.stop();
                     self.autosave.clear();
+                    self.live = playback::Live::default();
                     let mut s = self.state.borrow_mut();
                     s.project = Project::default();
                     s.history = History::default();
@@ -1360,16 +1465,14 @@ impl App {
                 self.status(t.hint());
             }
             Msg::CorrectPitch => self.correct_pitch(),
+            Msg::ShiftPitch => self.shift_pitch(),
             Msg::Quantize => self.quantize(),
             Msg::Level => self.level(),
             Msg::ScaleEditor => self.scale_editor(),
             Msg::DetectKey => self.detect_key(),
             Msg::TempoEditor => self.tempo_editor(),
             Msg::DetectTempo => self.detect_tempo(),
-            Msg::DetectChords => {
-                let chords = analysis::detect_chords(&self.state.borrow().project);
-                self.state.borrow_mut().change(|p| p.chords = chords);
-            }
+            Msg::DetectChords => self.detect_chords(),
             Msg::EditChord(t) => self.edit_chord(t),
             Msg::SoundEditor => self.sound_editor(),
             Msg::TrackMenu(i) => self.track_menu(i),
@@ -1504,7 +1607,7 @@ impl App {
 }
 
 /// Menu path, message and default key. "Ctrl" is Command on macOS.
-const MENU: [(&str, Msg, &str); 43] = [
+const MENU: [(&str, Msg, &str); 44] = [
     ("&File/&New", Msg::New, "Ctrl+N"),
     ("&File/&Open project", Msg::Open, "Ctrl+O"),
     ("&File/&Save", Msg::Save, "Ctrl+S"),
@@ -1528,6 +1631,7 @@ const MENU: [(&str, Msg, &str); 43] = [
     ("&Macros/Correct &Pitch", Msg::CorrectPitch, "Ctrl+1"),
     ("&Macros/&Quantize Time", Msg::Quantize, "Ctrl+2"),
     ("&Macros/&Leveling", Msg::Level, "Ctrl+3"),
+    ("&Macros/Shift pitch by &cents", Msg::ShiftPitch, "Ctrl+4"),
     ("&Song/&Key, scale and tuning", Msg::ScaleEditor, ""),
     ("&Song/C&ustom scale", Msg::CustomScale, ""),
     ("&Song/&Detect key", Msg::DetectKey, ""),
@@ -1777,6 +1881,7 @@ pub fn run(files: Vec<PathBuf>, with_demo: bool) -> Result<(), String> {
         grid,
         tools,
         player: None,
+        live: playback::Live::default(),
         recorder: None,
         input: input_ui::load_settings(),
         meter: input_ui::MeterState::default(),

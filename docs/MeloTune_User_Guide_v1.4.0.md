@@ -1,4 +1,4 @@
-# MeloTune User Guide v1.3.1
+# MeloTune User Guide v1.4.0
 
 ## Quick start
 
@@ -69,9 +69,15 @@ is selected.
 
 - **Correct Pitch (Ctrl+1):** pitch-center and drift strength; snap to chromatic,
   scale or chord grid. Percussive and Universal tracks are left alone.
+  *Skip if within (cents)* leaves notes that are already close exactly as recorded.
 - **Quantize Time (Ctrl+2):** to the tempo grid, or to note starts of a reference track
   (matches within 0.3 s).
 - **Leveling (Ctrl+3):** raise quiet notes and lower loud ones.
+- **Shift pitch by cents (Ctrl+4):** type a number; 100 cents is one semitone, negative
+  is down. It moves the selected notes, or the whole active track if none are selected.
+
+**For natural-sounding correction:** set *Skip if within* to 15-25, keep drift low to
+moderate (30-60%), and leave vibrato alone. Fix only what sounds wrong.
 
 ## Song
 
@@ -95,6 +101,7 @@ is selected.
 
 ## Transport and files
 
+- Edits made while playing are heard after a moment, without restarting.
 - Click the ruler to place the playhead; drag it to set a loop range; **Ctrl+L** loops.
 - **Space** plays and stops. Press it **twice quickly** to stop and return to the first note.
 - **Record (Ctrl+R)** adds a new track (10 minute limit); see *Recording* below.
@@ -115,7 +122,9 @@ is selected.
 4. Speak or sing and watch the meter. Aim for peaks around -12 to -6 dB; set the gain
    on the mic or interface itself.
 
-**While recording**, wait until the meter shows **REC** before you perform. It turns red
+**While recording**, the notes you sing appear in red and the playhead moves with them.
+This preview is rough; the full analysis runs when you stop. Wait until the meter shows
+**REC** before you perform. The meter turns red
 on clipping. Afterwards MeloTune warns if the take is silent, very quiet, clipped or
 has gaps. If the device is unplugged, what was captured is kept.
 
@@ -132,7 +141,7 @@ direct monitoring) and latency-corrected overdubbing.
 
 ## Progress and Cancel
 
-Loading, analysis, export and playback preparation show a progress bar at the bottom.
+Loading, saving, analysis, export and playback preparation show a progress bar at the bottom.
 **Cancel** stops the job and leaves your project as it was. A new recording's analysis
 has no Cancel button, so the take cannot be lost that way.
 
@@ -162,6 +171,7 @@ Defaults:
 | Ctrl+N / O / S / Shift+S | New / open / save / save as |
 | Ctrl+I / E / Q | Import / export WAV / quit |
 | Ctrl+A / M / K / J | Select all / mute / split at playhead / glue |
+| Ctrl+1 / 2 / 3 / 4 | Correct Pitch / Quantize / Leveling / shift by cents |
 | Ctrl+F | Fit view |
 | Arrows | Nudge pitch or time (Shift: 10 cents) |
 | Wheel | Scroll pitch; Shift: time; Ctrl: zoom time; Alt: zoom pitch |
@@ -172,5 +182,7 @@ Defaults:
 ```sh
 melotune analyze take.wav
 melotune tune take.wav tuned.wav --key A:minor --center 80 --drift 50
+melotune tune take.wav tuned.wav --tolerance 20   # fix only notes over 20 cents out
+melotune tune take.wav up.wav --center 0 --drift 0 --shift 15
 melotune midi take.wav take.mid
 ```

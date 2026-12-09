@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.4.0 - 2026-12-08
+
+### Added
+
+- Edits are heard while playback runs; only what changed is rendered again.
+- **Shift pitch by cents** (Ctrl+4, CLI `--shift`).
+- **Skip if within (cents)** in Correct Pitch (CLI `--tolerance`).
+- While recording, notes and a moving playhead are shown.
+- Automated tests of the real window.
+
+### Changed
+
+- Pitch-corrected audio sounds different from 1.3.1 by design: breath is kept out of
+  the pitch shifter, and corrections of joined notes meet gradually.
+
+### Performance
+
+- Rendered notes and tracks are cached for playback and export.
+- Saving and key, chord and tempo detection no longer freeze the window.
+- Undo stores only the notes that changed.
+
+### Fixed
+
+- Keyboard shortcuts could stop working after a background job.
+
 ## 1.3.1 - 2026-12-08
 
 ### Fixed

@@ -3,10 +3,12 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
+use melotune::analysis::LivePitch;
 use melotune::input::{self, ChannelPick, Collector, Meter, Settings, MAX_CHANNELS};
+use melotune::live::{Reader, Swap};
 use melotune::ring::Ring;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -18,6 +20,9 @@ pub fn output_rate() -> Option<u32> {
 }
 
 struct Shared {
+    /// v1.4.0: the audio, replaceable while it plays, and where it ends.
+    data: Swap,
+    end: AtomicUsize,
     position: AtomicUsize,
     done: AtomicBool,
     failed: AtomicBool,
@@ -32,29 +37,30 @@ pub struct Player {
 fn output_stream<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: &StreamConfig,
-    data: Arc<Vec<f32>>,
-    range: (usize, usize),
+    start: usize,
     looping: bool,
     shared: Arc<Shared>,
 ) -> Result<Stream, String> {
     let channels = usize::from(config.channels).max(1);
     let failed = shared.clone();
+    let mut reader = Reader::default();
     device
         .build_output_stream(
             config,
             move |out: &mut [T], _| {
                 // No locks or allocation on the audio thread.
                 let mut pos = shared.position.load(Ordering::Relaxed);
+                let end = shared.end.load(Ordering::Relaxed);
                 for frame in out.chunks_mut(channels) {
-                    if pos >= range.1 {
-                        if looping && range.1 > range.0 {
-                            pos = range.0;
+                    if pos >= end {
+                        if looping && end > start {
+                            pos = start;
                         } else {
                             shared.done.store(true, Ordering::Relaxed);
                         }
                     }
-                    let v = if pos < range.1 {
-                        let v = data.get(pos).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
+                    let v = if pos < end {
+                        let v = shared.data.read(&mut reader, pos).clamp(-1.0, 1.0);
                         pos += 1;
                         v
                     } else {
@@ -83,22 +89,37 @@ impl Player {
         let config = supported.config();
         let end = range.1.min(data.len());
         let range = (range.0.min(end), end);
+        // Room for notes dragged past the end while playing.
+        let spare = (data.len() / 4).max(config.sample_rate.0 as usize * 30);
         let shared = Arc::new(Shared {
+            data: Swap::new(&data, data.len() + spare),
+            end: AtomicUsize::new(range.1),
             position: AtomicUsize::new(from.clamp(range.0, range.1)),
             done: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         });
-        let data = Arc::new(data);
         let s = shared.clone();
         let stream = match supported.sample_format() {
-            SampleFormat::F32 => output_stream::<f32>(&device, &config, data, range, looping, s),
-            SampleFormat::I16 => output_stream::<i16>(&device, &config, data, range, looping, s),
-            SampleFormat::U16 => output_stream::<u16>(&device, &config, data, range, looping, s),
-            SampleFormat::I32 => output_stream::<i32>(&device, &config, data, range, looping, s),
+            SampleFormat::F32 => output_stream::<f32>(&device, &config, range.0, looping, s),
+            SampleFormat::I16 => output_stream::<i16>(&device, &config, range.0, looping, s),
+            SampleFormat::U16 => output_stream::<u16>(&device, &config, range.0, looping, s),
+            SampleFormat::I32 => output_stream::<i32>(&device, &config, range.0, looping, s),
             f => Err(format!("unsupported device format {f}")),
         }?;
         stream.play().map_err(|e| e.to_string())?;
         Ok(Player { _stream: stream, shared, rate: config.sample_rate.0 })
+    }
+
+    /// Swaps in a newer render without stopping. `end` is the new last sample.
+    pub fn update(&self, data: &[f32], end: usize) -> Update {
+        if data.len() > self.shared.data.capacity() {
+            return Update::Restart;
+        }
+        if !self.shared.data.publish(data) {
+            return Update::Later;
+        }
+        self.shared.end.store(end.min(data.len()), Ordering::Relaxed);
+        Update::Done
     }
 
     pub fn seconds(&self) -> f64 {
@@ -108,6 +129,14 @@ impl Player {
     pub fn finished(&self) -> bool {
         self.shared.done.load(Ordering::Relaxed) || self.shared.failed.load(Ordering::Relaxed)
     }
+}
+
+pub enum Update {
+    Done,
+    /// The audio thread has not finished the last hand-over.
+    Later,
+    /// The song grew past the space reserved.
+    Restart,
 }
 
 /// A recording device as shown to the user.
@@ -227,6 +256,8 @@ pub struct Recorder {
     /// Frames collected so far, for the length limit.
     collected: Arc<AtomicUsize>,
     collector: Option<JoinHandle<(Vec<f32>, usize)>>,
+    /// v1.4.0: pitch of each hop so far, for the live view.
+    pitches: Arc<Mutex<Vec<f32>>>,
     limit: usize,
     pub meter: Arc<Meter>,
     error: Arc<AtomicBool>,
@@ -324,8 +355,10 @@ impl Recorder {
         let ring = Arc::new(Ring::new(rate as usize * width * if width == 1 { 4 } else { 2 }));
         let stop = Arc::new(AtomicBool::new(false));
         let collected = Arc::new(AtomicUsize::new(0));
+        let pitches = Arc::new(Mutex::new(Vec::new()));
         // A thread of its own, because dialogs stall the UI loop's timer.
         let collector = {
+            let pitches = pitches.clone();
             let (ring, stop, collected) = (ring.clone(), stop.clone(), collected.clone());
             std::thread::Builder::new()
                 .name("melotune-record".into())
@@ -333,6 +366,8 @@ impl Recorder {
                     let mut take = Collector::new(width, limit);
                     let mut queued = Vec::new();
                     let mut lost = 0;
+                    let mut live = LivePitch::new(rate);
+                    let mut seen = 0;
                     loop {
                         // Read the flag first, so the final drain gets everything.
                         let last = stop.load(Ordering::Acquire);
@@ -343,6 +378,11 @@ impl Recorder {
                         queued.clear();
                         ring.drain_into(&mut queued);
                         take.add(&queued);
+                        let found = live.push(take.since(seen));
+                        seen = take.frames();
+                        if let Ok(mut all) = pitches.lock() {
+                            all.extend(found);
+                        }
                         collected.store(take.frames(), Ordering::Relaxed);
                         if last {
                             return (take.finish(), lost);
@@ -359,6 +399,7 @@ impl Recorder {
             stop,
             collected,
             collector: Some(collector),
+            pitches,
             limit,
             meter: meter.clone(),
             error: error.clone(),
@@ -390,6 +431,11 @@ impl Recorder {
         recorder.stream = Some(stream);
         recorder.seen.1 = Instant::now();
         Ok(recorder)
+    }
+
+    /// Pitch frames from hop `from` onwards.
+    pub fn pitches_since(&self, from: usize) -> Vec<f32> {
+        self.pitches.lock().map_or_else(|_| Vec::new(), |p| p[from.min(p.len())..].to_vec())
     }
 
     // v1.0.1: lets the UI finish a take that hit the length limit.

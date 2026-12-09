@@ -781,28 +781,67 @@ pub fn resample_to(audio: &mut Audio, rate: u32, monitor: &Monitor) -> Result<()
     Ok(())
 }
 
-/// Snapshot undo. Audio and analysis are shared by `Arc`, so snapshots are cheap.
+/// A stored state. v1.4.0: unchanged notes are shared with the step before, so
+/// a step costs only what it changed.
+struct Snapshot {
+    /// The project with its note lists taken out.
+    project: Project,
+    notes: Vec<Vec<Arc<Note>>>,
+}
+
+impl Snapshot {
+    fn new(mut project: Project, like: Option<&Snapshot>) -> Snapshot {
+        let known: std::collections::HashMap<u64, &Arc<Note>> =
+            like.into_iter().flat_map(|s| s.notes.iter().flatten()).map(|n| (n.id, n)).collect();
+        let notes = project
+            .tracks
+            .iter_mut()
+            .map(|t| {
+                std::mem::take(&mut t.notes)
+                    .into_iter()
+                    .map(|n| match known.get(&n.id) {
+                        Some(old) if ***old == n => Arc::clone(old),
+                        _ => Arc::new(n),
+                    })
+                    .collect()
+            })
+            .collect();
+        Snapshot { project, notes }
+    }
+
+    fn restore(self) -> Project {
+        let mut project = self.project;
+        for (t, notes) in project.tracks.iter_mut().zip(self.notes) {
+            t.notes = notes.into_iter().map(Arc::unwrap_or_clone).collect();
+        }
+        project
+    }
+}
+
 #[derive(Default)]
 pub struct History {
-    undo: Vec<Project>,
-    redo: Vec<Project>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
 }
 
 impl History {
     const LIMIT: usize = 100;
 
     pub fn push(&mut self, before: Project) {
+        let step = Snapshot::new(before, self.undo.last());
         if self.undo.len() == Self::LIMIT {
             self.undo.remove(0);
         }
-        self.undo.push(before);
+        self.undo.push(step);
         self.redo.clear();
     }
 
     pub fn undo(&mut self, current: &mut Project) -> bool {
         match self.undo.pop() {
-            Some(p) => {
-                self.redo.push(std::mem::replace(current, p));
+            Some(step) => {
+                let now = std::mem::take(current);
+                self.redo.push(Snapshot::new(now, Some(&step)));
+                *current = step.restore();
                 true
             }
             None => false,
@@ -811,20 +850,28 @@ impl History {
 
     pub fn redo(&mut self, current: &mut Project) -> bool {
         match self.redo.pop() {
-            Some(p) => {
-                self.undo.push(std::mem::replace(current, p));
+            Some(step) => {
+                let now = std::mem::take(current);
+                self.undo.push(Snapshot::new(now, Some(&step)));
+                *current = step.restore();
                 true
             }
             None => false,
         }
     }
 
+    /// Separate note records held by all steps (for tests and diagnostics).
+    pub fn stored_notes(&self) -> usize {
+        let all = self.undo.iter().chain(&self.redo).flat_map(|s| s.notes.iter().flatten());
+        all.map(Arc::as_ptr).collect::<std::collections::HashSet<_>>().len()
+    }
+
     /// Reverts the latest step without keeping it for redo.
     // v1.0.1: used to take back the split made by the first half of a double-click.
     pub fn cancel_last(&mut self, current: &mut Project) -> bool {
         match self.undo.pop() {
-            Some(p) => {
-                *current = p;
+            Some(step) => {
+                *current = step.restore();
                 true
             }
             None => false,
@@ -835,7 +882,7 @@ impl History {
     // v1.0.1: undo after a first save no longer writes a second copy of the audio.
     pub fn adopt_paths(&mut self, saved: &Project) {
         for snapshot in self.undo.iter_mut().chain(&mut self.redo) {
-            for t in &mut snapshot.tracks {
+            for t in &mut snapshot.project.tracks {
                 if let Some(s) = saved.tracks.iter().find(|s| Arc::ptr_eq(&s.audio, &t.audio)) {
                     t.path.clone_from(&s.path);
                 }

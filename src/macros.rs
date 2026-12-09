@@ -35,28 +35,57 @@ pub fn snap_pitch(project: &Project, pitch: f32, time: f64, snap: Snap) -> f32 {
 /// `center` pulls pitch centres toward the grid, `drift` removes pitch drift;
 /// both 0..1. Applied relative to the analysed original, so it is repeatable.
 pub fn correct_pitch(project: &mut Project, ids: &[u64], center: f32, drift: f32, snap: Snap) {
+    correct_pitch_beyond(project, ids, center, drift, snap, 0.0);
+}
+
+/// Shifts every listed pitched note by `cents` (v1.4.0). Returns how many.
+pub fn shift_cents(project: &mut Project, ids: &[u64], cents: f32) -> usize {
+    let ids = pitched_only(project, ids);
+    if cents.is_finite() && cents != 0.0 {
+        project.edit(&ids, |n| n.pitch += cents.clamp(-2400.0, 2400.0) / 100.0);
+    }
+    ids.len()
+}
+
+fn pitched_only(project: &Project, ids: &[u64]) -> Vec<u64> {
     // v1.3.1: one pass over the notes instead of a search per id.
     let pitched: std::collections::HashSet<u64> = project
         .tracks
         .iter()
         .filter(|t| t.algorithm.is_pitched())
-        .flat_map(|t| t.notes.iter().map(|n| n.id))
+        .flat_map(|t| t.notes.iter().filter(|n| n.live()).map(|n| n.id))
         .collect();
-    let ids: Vec<u64> = ids.iter().copied().filter(|id| pitched.contains(id)).collect();
-    let targets: Vec<(u64, f32)> = project
-        .notes_in(&ids)
-        .map(|n| {
+    ids.iter().copied().filter(|id| pitched.contains(id)).collect()
+}
+
+/// `correct_pitch` that leaves alone any note already within `tolerance` cents
+/// of its target, so good notes stay untouched audio (v1.4.0). Returns how many
+/// notes were corrected.
+pub fn correct_pitch_beyond(
+    project: &mut Project,
+    ids: &[u64],
+    center: f32,
+    drift: f32,
+    snap: Snap,
+    tolerance: f32,
+) -> usize {
+    let tolerance = if tolerance.is_finite() { tolerance.max(0.0) } else { 0.0 };
+    let map: std::collections::HashMap<u64, f32> = project
+        .notes_in(&pitched_only(project, ids))
+        .filter_map(|n| {
             let goal = snap_pitch(project, n.pitch, n.start + n.length / 2.0, snap);
-            (n.id, n.pitch + (goal - n.pitch) * unit(center))
+            let off = (goal - n.pitch).abs() * 100.0;
+            (tolerance == 0.0 || off > tolerance).then(|| (n.id, n.pitch + (goal - n.pitch) * unit(center)))
         })
         .collect();
-    let map: std::collections::HashMap<u64, f32> = targets.into_iter().collect();
+    let ids: Vec<u64> = map.keys().copied().collect();
     project.edit(&ids, |n| {
         if let Some(p) = map.get(&n.id) {
             n.pitch = *p;
         }
         n.drift = 1.0 - unit(drift);
     });
+    ids.len()
 }
 
 /// Moves note starts toward the grid (`division` steps per beat), or toward the

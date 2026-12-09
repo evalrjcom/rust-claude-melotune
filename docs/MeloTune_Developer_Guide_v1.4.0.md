@@ -1,13 +1,14 @@
-# MeloTune Developer Guide v1.3.1
+# MeloTune Developer Guide v1.4.0
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `src/melotune_v1.3.1.rs` | Binary entry point and CLI |
+| `src/melotune_v1.4.0.rs` | Binary entry point and CLI |
 | `src/lib.rs` | Headless core |
 | `src/analysis.rs` | YIN, segmentation, onsets, multi-pitch separation, tempo, chords |
 | `src/render.rs` | PSOLA / WSOLA resynthesis, Sound Editor filter, mix |
+| `src/live.rs`, `src/ui/playback.rs` | Swappable playback buffer; following edits while playing |
 | `src/dsp.rs` | FFT, STFT, WSOLA, resampler |
 | `src/model.rs` | Project, notes, undo |
 | `src/progress.rs` | Progress, cancel and the thread-splitting `parallel_map` |
@@ -63,7 +64,10 @@ by GitHub in 2027), so the Apple-silicon half is built but never run in CI.
 The UI thread owns all state. Loading, analysis, export and playback rendering run on a
 worker that receives a cheap `Project` clone (audio is `Arc`) and posts a `Job` back.
 Editing is disabled while a worker runs; each job gets a fresh `Monitor`.
-Recording adds a collector thread, and autosave writes on a short-lived thread. Never hold a `RefCell` borrow across a
+Saving and key, chord and tempo detection also use a worker and return a closure
+(`Job::Apply`) to run on the UI thread.
+Recording adds a collector thread, which also tracks pitch for the live view, and
+autosave writes on a short-lived thread. Never hold a `RefCell` borrow across a
 dialog: dialogs run a nested event loop that redraws.
 
 ## Pitch shifting
@@ -78,6 +82,32 @@ PSOLA in `render.rs`. What keeps it clean:
 - The shift is the difference between the wanted and analysed pitch curves.
 - A note continues the previous note's grain positions across their crossfade.
 - Unvoiced holes of up to 30 ms are bridged.
+- Breath (the noisy part above 3.5 kHz) is set aside before shifting and added back
+  at its source time, so it does not turn into a buzz.
+- Where two joined notes are corrected by different amounts, the correction ramps
+  across the join (45 ms each side) instead of stepping.
+
+## Render cache and live playback (v1.4.0)
+
+`render::RenderCache` keeps, per source, the analysis for shifting, each note's clip
+and the finished track. A clip is reused only if the note, both neighbours, its
+margins and the grain positions it started from are all equal, so cached output is
+bit-identical to a fresh render (tested with random edits). Entries are found by the
+audio `Arc`, held weakly. The cache and the two playback buffers cost several times
+the audio's size in memory.
+
+While playing, `ui/playback.rs` renders a changed project on its own thread and
+publishes it to `live::Swap`, which cross-fades the callback to it without locks.
+A song that outgrows the reserved space restarts at the playhead.
+
+Undo keeps one copy of each unchanged note, shared between steps.
+
+## Window tests
+
+`tools/gui_test.sh target/release/melotune` drives the real window under Xvfb with
+xdotool and checks saved files and the title. CI runs it on Linux. It covers editing,
+saving, undo/redo, shift by cents, Correct Pitch, key detection and reopening; not
+playback or recording.
 
 ## Recording
 
@@ -130,6 +160,12 @@ Merging that to `main` publishes the release: no manual tag. `tools/publish_rele
 takes the version from `Cargo.toml` and the notes from that version's `CHANGELOG.md`
 section, uploads to a draft, then publishes. A version that is already published is
 left alone, so ordinary merges release nothing. Binary names follow the version.
+
+## Audit notes (v1.4.0)
+
+- Found by the window test: a background job left the keyboard in an inspector text
+  box, so Ctrl+Z and the arrows did nothing afterwards. Focus now returns to the editor.
+- Cancel during detection applied the result anyway; it now changes nothing.
 
 ## Audit notes (v1.3.1)
 

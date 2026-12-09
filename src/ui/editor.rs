@@ -232,6 +232,17 @@ pub fn draw_editor(s: &State, w: &Widget) {
             }
         }
     }
+    // v1.4.0: the take being recorded.
+    if let Some(take) = &s.take {
+        let half = ((s.row * 0.35) as i32).max(2);
+        for &(from, to, pitch) in &take.notes {
+            let (x0, x1) = (s.x_of(x, from as f64 * take.hop), s.x_of(x, to as f64 * take.hop));
+            if x1 >= x + KEY_W && x0 <= x + wd {
+                let my = s.y_of(y, pitch);
+                draw::draw_rect_fill(x0, my - half, (x1 - x0).max(2), half * 2, Color::from_rgb(235, 90, 80));
+            }
+        }
+    }
     if let Drag::Band { x: ax, y: ay, to_x, to_y, .. } | Drag::Zoom { x: ax, y: ay, to_x, to_y } = s.drag {
         draw::set_draw_color(Color::White);
         draw::draw_rect(ax.min(to_x), ay.min(to_y), (ax - to_x).abs(), (ay - to_y).abs());
@@ -260,7 +271,7 @@ pub fn draw_editor(s: &State, w: &Widget) {
         draw::set_draw_color(Color::from_rgb(255, 70, 70));
         draw::draw_line(px, y, px, y + ht);
     }
-    if s.project.tracks.is_empty() {
+    if s.project.tracks.is_empty() && s.take.is_none() {
         draw::set_font(Font::Helvetica, 16);
         draw::set_draw_color(Color::from_rgb(180, 180, 180));
         draw::draw_text("File > Import audio (Ctrl+I), or Help > Load demo", x + KEY_W + 30, body + 60);
@@ -603,6 +614,10 @@ pub fn attach_editor(w: &mut Widget, state: Rc<RefCell<State>>, send: app::Sende
             return true;
         }
         let Ok(mut s) = state.try_borrow_mut() else { return false };
+        // The view follows the take; nothing can be edited meanwhile.
+        if s.take.is_some() && matches!(ev, Event::Push | Event::Drag | Event::Released | Event::KeyDown) {
+            return false;
+        }
         match ev {
             Event::Push => {
                 let _ = w.take_focus();

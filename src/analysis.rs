@@ -128,6 +128,60 @@ pub fn hop_size(rate: u32) -> usize {
     ((rate as usize * 256) / 44_100).max(64)
 }
 
+/// Pitch tracking of audio as it arrives, for showing a take (v1.4.0).
+pub struct LivePitch {
+    yin: Yin,
+    hop: usize,
+    /// Audio not yet fully analysed; `base` is the position of its first sample.
+    buffer: Vec<f32>,
+    base: usize,
+    next: usize,
+}
+
+impl LivePitch {
+    pub fn new(rate: u32) -> LivePitch {
+        let rate = rate.max(8_000);
+        LivePitch { yin: Yin::new(rate), hop: hop_size(rate), buffer: Vec::new(), base: 0, next: 0 }
+    }
+
+    /// Adds audio; returns Hz (0 = no pitch) for each new hop.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<f32> {
+        self.buffer.extend_from_slice(samples);
+        let reach = (self.yin.w + self.yin.tau_max) / 2 + 1;
+        let mut out = Vec::new();
+        while self.next * self.hop + reach <= self.base + self.buffer.len() {
+            let center = self.next * self.hop - self.base;
+            let near =
+                &self.buffer[center.saturating_sub(self.hop)..(center + self.hop).min(self.buffer.len())];
+            let loud = near.iter().map(|v| v * v).sum::<f32>() / near.len().max(1) as f32 > 2.5e-5;
+            out.push(if loud { self.yin.detect(&self.buffer, center).0 } else { 0.0 });
+            self.next += 1;
+        }
+        // Keep only what later frames can still look at.
+        let keep = (self.next * self.hop).saturating_sub(reach.max(self.hop)).saturating_sub(self.base);
+        self.buffer.drain(..keep.min(self.buffer.len()));
+        self.base += keep;
+        out
+    }
+}
+
+/// A rough note seen while recording: (first hop, end hop, MIDI pitch).
+pub type LiveNote = (usize, usize, f32);
+
+/// Appends pitch frames to a running list of rough notes (v1.4.0).
+pub fn grow_live_notes(notes: &mut Vec<LiveNote>, first: usize, f0: &[f32], a4: f32) {
+    for (i, f) in f0.iter().enumerate().filter(|(_, f)| **f > 0.0) {
+        let (at, pitch) = (first + i, music::hz_to_midi(*f, a4));
+        match notes.last_mut() {
+            Some(n) if at <= n.1 + 4 && (pitch - n.2).abs() < 0.8 => {
+                n.2 += (pitch - n.2) / (at + 1 - n.0) as f32;
+                n.1 = at + 1;
+            }
+            _ => notes.push((at, at + 1, pitch)),
+        }
+    }
+}
+
 /// Per-hop pitch, level and sibilance.
 // v1.1.0: frames are independent, so they are analysed on every core.
 fn frames(x: &[f32], rate: u32, monitor: &Monitor, block: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<bool>)> {

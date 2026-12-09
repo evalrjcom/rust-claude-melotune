@@ -1297,3 +1297,197 @@ fn a_project_too_large_to_reopen_is_not_written() {
     assert!(!path.exists());
     std::fs::remove_dir_all(dir).ok();
 }
+
+// ---- v1.4.0 ----
+
+#[test]
+fn cached_renders_match_fresh_ones_and_redo_only_what_changed() {
+    use melotune::progress::Monitor;
+    use melotune::render::RenderCache;
+    for (seed, algorithm) in
+        [(11u64, Algorithm::Melodic), (12, Algorithm::Polyphonic), (13, Algorithm::Percussive)]
+    {
+        let mut dice = Dice(seed * 0x9E37_79B9);
+        let mut p = project_with(two_notes(), algorithm);
+        let mut cache = RenderCache::default();
+        for step in 0..60 {
+            let live: Vec<u64> = p.tracks[0].notes.iter().filter(|n| n.live()).map(|n| n.id).collect();
+            if let Some(&id) = live.get(dice.roll(live.len() as u64) as usize) {
+                let n = p.note(id).unwrap().clone();
+                let x = dice.unit();
+                match dice.roll(7) {
+                    0 => {
+                        p.split_note(id, n.start + n.length * x);
+                    }
+                    1 => {
+                        p.merge_with_next(id);
+                    }
+                    2 => p.edit(&[id], |n| n.pitch += x as f32 - 0.5),
+                    3 => p.edit(&[id], |n| n.start += 0.1 * (x - 0.5)),
+                    4 => p.edit(&[id], |n| n.gain_db = x as f32 * -6.0),
+                    5 if p.tracks[0].notes.len() < 40 => {
+                        let clip = p.copy_notes(&[id]);
+                        p.paste(&clip, x * 3.0);
+                    }
+                    _ => p.edit(&[id], |n| n.formant = x as f32 * 3.0),
+                }
+            }
+            let cached = render::mix_cached(&p, &Monitor::default(), &mut cache).unwrap();
+            assert!(cached == render::mix(&p), "seed {seed} step {step}");
+        }
+    }
+    // An unchanged project costs nothing; one gain change costs one note.
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let ids: Vec<u64> = p.tracks[0].notes.iter().map(|n| n.id).collect();
+    p.edit(&ids, |n| n.formant = 1.0);
+    let mut cache = RenderCache::default();
+    render::mix_cached(&p, &Monitor::default(), &mut cache).unwrap();
+    let first = cache.made;
+    render::mix_cached(&p, &Monitor::default(), &mut cache).unwrap();
+    assert_eq!(cache.made, first);
+    p.edit(&ids[..1], |n| n.gain_db = -3.0);
+    render::mix_cached(&p, &Monitor::default(), &mut cache).unwrap();
+    // The note itself, and its neighbour which reads it for glides and joins.
+    assert!(cache.made - first <= 2, "{} {first}", cache.made);
+}
+
+#[test]
+fn undo_steps_share_unchanged_notes() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let id = p.tracks[0].notes[0].id;
+    let count = p.tracks[0].notes.len();
+    let mut history = History::default();
+    let original = p.clone();
+    for _ in 0..50 {
+        history.push(p.clone());
+        p.edit(&[id], |n| n.pitch += 0.1);
+    }
+    assert!(history.stored_notes() <= count + 50, "{}", history.stored_notes());
+    let edited = p.clone();
+    while history.undo(&mut p) {}
+    assert!(p.same_content(&original));
+    while history.redo(&mut p) {}
+    assert!(p.same_content(&edited));
+}
+
+#[test]
+fn cents_shift_and_tolerance() {
+    let mut p = project_with(two_notes(), Algorithm::Melodic);
+    let ids: Vec<u64> = p.tracks[0].notes.iter().map(|n| n.id).collect();
+    p.edit(&ids[..1], |n| n.pitch = 60.08);
+    p.edit(&ids[1..2], |n| n.pitch = 64.40);
+    let kept = p.note(ids[0]).unwrap().clone();
+    let fixed = macros::correct_pitch_beyond(&mut p, &ids[..2], 1.0, 0.5, macros::Snap::Chromatic, 20.0);
+    assert_eq!(fixed, 1);
+    assert_eq!(p.note(ids[0]), Some(&kept), "a note within tolerance is not touched at all");
+    assert!((p.note(ids[1]).unwrap().pitch - 64.0).abs() < 1e-5);
+    assert_eq!(macros::shift_cents(&mut p, &ids[..2], -25.0), 2);
+    assert!((p.note(ids[1]).unwrap().pitch - 63.75).abs() < 1e-5);
+}
+
+#[test]
+fn swapped_audio_crossfades_and_waits_for_the_reader() {
+    use melotune::live::{Reader, Swap};
+    let swap = Swap::new(&[1.0; 4000], 5000);
+    let mut reader = Reader::default();
+    assert_eq!(swap.read(&mut reader, 0), 1.0);
+    assert!(!swap.publish(&[0.0; 6000]), "too long");
+    assert!(swap.publish(&[0.0; 5000]));
+    assert!(!swap.publish(&[0.5; 5000]), "reader has not moved over yet");
+    let heard: Vec<f32> = (0..600).map(|i| swap.read(&mut reader, i)).collect();
+    assert!(heard.windows(2).all(|w| (w[0] - w[1]).abs() < 0.01), "no step");
+    assert_eq!(heard[599], 0.0);
+    assert!(swap.publish(&[0.5; 100]));
+    for i in 0..600 {
+        swap.read(&mut reader, i);
+    }
+    assert_eq!((swap.read(&mut reader, 50), swap.read(&mut reader, 100)), (0.5, 0.0));
+}
+
+#[test]
+fn live_pitch_follows_a_take_in_small_pieces() {
+    use melotune::analysis::{grow_live_notes, LivePitch};
+    let take = two_notes();
+    let mut live = LivePitch::new(take.sample_rate);
+    let (mut notes, mut frames) = (Vec::new(), 0);
+    for piece in take.samples.chunks(441) {
+        let f0 = live.push(piece);
+        grow_live_notes(&mut notes, frames, &f0, 440.0);
+        frames += f0.len();
+    }
+    notes.retain(|n| n.1 - n.0 > 20);
+    let (_, found) = analyze(&take, Algorithm::Melodic, 440.0);
+    assert_eq!(notes.len(), found.len());
+    for (a, b) in notes.iter().zip(&found) {
+        assert!((a.2 - b.pitch).abs() < 0.2, "{a:?} {}", b.pitch);
+    }
+}
+
+/// Harmonics of `hz` below 3 kHz, plus breath noise above it.
+fn breathy(hz: f64, seconds: f64) -> Audio {
+    let mut dice = Dice(99);
+    let n = (seconds * f64::from(SR)) as usize;
+    let (mut a, mut b) = (0.0f32, 0.0f32);
+    let samples = (0..n)
+        .map(|i| {
+            let t = i as f64 / f64::from(SR);
+            let tone: f64 =
+                (1..=10).map(|h| (std::f64::consts::TAU * hz * h as f64 * t).sin() / h as f64).sum();
+            // Second difference: noise concentrated at the top.
+            let white = dice.unit() as f32 - 0.5;
+            let hiss = white - 2.0 * a + b;
+            (b, a) = (a, white);
+            0.15 * tone as f32 + 0.03 * hiss
+        })
+        .collect();
+    Audio { sample_rate: SR, samples }
+}
+
+/// Energy of the third difference: all but removes the harmonics.
+fn air_level(x: &[f32]) -> f32 {
+    let part = &x[x.len() / 4..x.len() * 3 / 4];
+    let e: f32 = part.windows(4).map(|w| (w[3] - 3.0 * w[2] + 3.0 * w[1] - w[0]).powi(2)).sum();
+    (e / part.len() as f32).sqrt()
+}
+
+#[test]
+fn breath_survives_a_large_shift() {
+    let audio = breathy(220.0, 1.5);
+    let before = air_level(&audio.samples);
+    let mut p = project_with(audio, Algorithm::Melodic);
+    let ids: Vec<u64> = p.tracks[0].notes.iter().map(|n| n.id).collect();
+    p.edit(&ids, |n| n.pitch += 4.0);
+    let after = air_level(&render::mix(&p));
+    assert!((after / before - 1.0).abs() < 0.2, "{before} {after}");
+}
+
+/// Pitch in MIDI numbers of about four cycles centred on `at` seconds.
+fn short_pitch(x: &[f32], at: f64) -> f32 {
+    let mid = (at * f64::from(SR)) as usize;
+    let seg = &x[mid - 400..mid + 400];
+    let score = |lag: usize| {
+        let (a, b) = (&seg[..seg.len() - lag], &seg[lag..]);
+        let dot: f32 = a.iter().zip(b).map(|(p, q)| p * q).sum();
+        let e: f32 = a.iter().map(|v| v * v).sum::<f32>() * b.iter().map(|v| v * v).sum::<f32>();
+        dot / e.sqrt().max(1e-9)
+    };
+    let lag = (150..300).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap();
+    music::hz_to_midi(SR as f32 / lag as f32, 440.0)
+}
+
+#[test]
+fn corrections_of_joined_notes_meet_halfway() {
+    let mut p = project_with(breathy(220.0, 1.5), Algorithm::Melodic);
+    let first = p.tracks[0].notes[0].clone();
+    let at = first.start + first.length / 2.0;
+    let second = p.split_note(first.id, at).unwrap();
+    p.edit(&[first.id], |n| n.pitch += 1.0);
+    p.edit(&[second], |n| n.pitch -= 1.0);
+    let out = render::mix(&p);
+    let base = first.pitch;
+    assert!((short_pitch(&out, at - 0.2) - base - 1.0).abs() < 0.25);
+    assert!((short_pitch(&out, at + 0.2) - base + 1.0).abs() < 0.25);
+    // At the join the correction is passing through the middle.
+    let join = short_pitch(&out, at) - base;
+    assert!(join.abs() < 0.6, "{join}");
+}
